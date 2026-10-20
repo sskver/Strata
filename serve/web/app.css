@@ -173,6 +173,12 @@ main { flex: 1; min-height: 0; display: flex; }
 .req-head__tools { display: flex; align-items: center; gap: var(--st-s-3); }
 .req-head__tools .st-btn { height: 32px; padding: 0 12px; font-size: var(--st-fs-sm); }
 .table-wrap { overflow-x: auto; }
+/* Recent requests: keep headings, values and status badges on one line. */
+#req-wrap .st-table th,
+#req-wrap .st-table td {
+  white-space: nowrap;
+  padding-inline: 8px;
+}
 .table-wrap.all { max-height: 420px; overflow-y: auto; }
 .req-card .st-table th, .req-card .st-table td { padding: 9px 10px; white-space: nowrap; }
 .req-totals { margin: 0; font-size: var(--st-fs-sm); }
@@ -260,3 +266,11 @@ main { flex: 1; min-height: 0; display: flex; }
   .kpi__value { font-size: var(--st-fs-xl); }
   .chart { height: 150px; }
 }
+/* Images tab (POST /v1/images/generations) */
+.img-form{display:flex;flex-direction:column;gap:12px}
+.img-prompt{height:auto;padding:10px 14px;resize:vertical}
+.img-row{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+.img-results{display:flex;flex-direction:column;gap:12px}
+.img-results figure{margin:0}
+.img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
+.img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}

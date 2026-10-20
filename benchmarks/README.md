@@ -14,6 +14,13 @@ This directory is the contributor-facing index for Strata benchmark results acro
 | 2 × NVIDIA Tesla V100-PCIE-16GB | Qwen3.8-Flash-Next | Q2_0 | 2K / 4K / 8K / 16K / 32K | [INT8-KV prefill with FP16 tensor-core experts, 2026-10-03](v100-q2_0-prefill-2026-10-03.md) |
 | 2 × NVIDIA Tesla V100-PCIE-16GB | Qwen3.8-Flash-Next | Q2_0 | 2K / 8K / 32K | [Upstream v0.1.39 merge on fork main, 2026-10-04](v100-q2_0-upstream-v0139-2026-10-04.md) |
 | 2 × NVIDIA Tesla V100-PCIE-16GB, Gen3 x4 + x16 | Qwen3.8-Flash-Next | IQ3_S | 4K / 32K | [Expert transfer tests, 2026-10-06](v100-iq3_s-expert-transfer-2026-10-06.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB + Ryzen 5 3600 | Qwen3.8-Flash-Next | IQ3_S | 256 / 600 / 2K | [Multi-GPU CPU-assisted prefill, 2026-10-07](v100-multi-gpu-cpu-prefill-2026-10-07.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB + Ryzen 5 3600 | Qwen3.8-Flash-Next | IQ3_S | 2K / 8K / 32K | [Selected v0.1.41 changes, 2026-10-08](v100-iq3_s-v0141-2026-10-08.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB, Gen3 x4 + x16 + Ryzen 5 3600 | Qwen3.8-Flash-Next | IQ3_S | 2K / 8K / 32K | [CPU and SSD study, 2026-10-10](v100-iq3_s-prefill-wmma.md#cpu-and-ssd-study-2026-10-10) |
+| 2 × NVIDIA Tesla V100-SXM2-16GB, Gen3 x16 + x16 + Xeon E5-2696 v3 | Qwen3.8-Flash-Next | IQ3_S | 2K / 32K | [Image encoder's VRAM as expert-cache capacity, 2026-10-10](v100-sxm2-iq3_s-vision-vram-2026-10-10.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB + Ryzen 5 3600 | Qwen3.8-Flash-Next | IQ3_S | 2K | [Selected v0.1.43 performance ports, 2026-10-11](v100-upstream-v0.1.43-2026-10-11.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB | Qwen3.8-Flash-Next | IQ3_S | 0–2K differences / 2K–32K cold | [Agentic prefill runtime and kernel changes, 2026-10-13](v100-agentic-prefill-2026-10-13.md) |
+| 2 × NVIDIA Tesla V100-PCIE-16GB | Qwen3.8-Flash-Next | Mixed IQ3_XXS / IQ2_S / IQ3_S / IQ4_XS | 0–2K differences / 2K–32K cold | [Mixed-format kernels and safe early refill, 2026-10-14](v100-agentic-occupancy-2026-10-14.md) |
 
 ## Contributing results
 1. Run the existing [`bench/run_v100_bench.py`](../bench/run_v100_bench.py) runner for the published workload, or add the closest equivalent runner under `bench/`.
@@ -21,5 +28,7 @@ This directory is the contributor-facing index for Strata benchmark results acro
 3. Add a Markdown summary in this directory named `<accelerator>-<quant>-<date>.md` and put raw output in `bench/results/<date>-<short-hardware-name>/`.
 4. Include enough system information to explain performance: GPU model and count, VRAM, CPU, RAM, storage, operating system, CUDA/driver versions, Strata commit, and thermal or power limits.
 5. Link the new result from the table above.
+6. For a per-turn agentic comparison, use [`tools/agent_turns_bench.py`](../tools/agent_turns_bench.py) with `--workload agentic`. Report the measured values of each turn (`added`, `prompt_n`, `cache_n`, `request_ms`). Do not report a requested size as a measured value.
+7. For a direct chained measurement with no HTTP layer, use [`bench/run_v100_prefill.py`](../bench/run_v100_prefill.py) with `--chain`. One prefix turn reads the shared context. Then each turn adds an exact number of tokens. Report the engine's own counts for each turn: `reused`, `prompt_read`, `prompt_ms`, and `decode_tps`. The requested diff is not a read count.
 
-Do not include API keys, usernames, home-directory paths, hostnames, private IP addresses, or other machine-specific identifiers. Results should distinguish measured values from estimates and mention throttling, warm caches, or other conditions that can materially affect comparisons.
+Do not include API keys, usernames, home-directory paths, hostnames, private IP addresses, or other machine-specific identifiers. Results should distinguish measured values from estimates and mention throttling, warm caches, or other conditions that can materially affect comparisons. Write the report in ASD-STE100 Simplified Technical English: short sentences, one instruction or fact in each, active voice, and one term for one thing throughout.

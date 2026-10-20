@@ -14,6 +14,7 @@ The other chips are synthetic (their KFD gfx_target_version and pci.ids ids).  N
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -90,12 +91,12 @@ class ExactArch(unittest.TestCase):
 
     def test_matches_the_engines_header(self):
         """include/strata/kernels/gfx_arch.hpp is the reference: gfx1151 has the WMMA kernels and the gfx1151 defaults;
-        gfx1103 and gfx1152 are outside its list."""
+        gfx1103 (Radeon 780M/760M, 0.1.44) shares the gfx11 WMMA kernels; gfx1152 is outside the list."""
         hpp = (ROOT / "include/strata/kernels/gfx_arch.hpp").read_text(encoding="utf-8")
         wmma = re.search(r"gfx_arch_is_gfx11_wmma.*?\n}", hpp, re.S).group(0)
         listed = set(re.findall(r'"(gfx\d+)"', wmma))
         self.assertIn("gfx1151", listed)
-        self.assertNotIn("gfx1103", listed)
+        self.assertIn("gfx1103", listed)          # 0.1.44: the 780M runs the gfx11 WMMA kernels (decode x1.53)
         self.assertNotIn("gfx1152", listed)
         self.assertIn('gfx_arch_is(gcn, "gfx1151")', hpp)
         self.assertEqual(setup.STRIX_HALO_ARCH, "gfx1151")
@@ -107,6 +108,48 @@ class ExactArch(unittest.TestCase):
         for a in ("gfx1150", "gfx1152", "gfx1103"):                                  # never supported by accident
             self.assertNotIn(a, setup.AMD_ARCHS)
         self.assertIn("docs/STRIX_HALO.md", setup.AMD_CARDS)
+
+# gfx1151 arch defaults that setup does not copy to gfx1103 / gfx1150: HCD_EXACT copies the gfx1151 hipBLASLt table's
+# solutions, TOPK_REG_MIN_BLOCKS (#1943: the top-k register-kernel line at 4096 blocks, the crossover with the
+# cooperative scan) was measured on gfx1151 only
+_NOT_COPIED = ("STRATA_HCD_EXACT", "STRATA_TOPK_REG_MIN_BLOCKS")
+
+
+
+class Gfx1103Switches(unittest.TestCase):
+    def test_is_the_gfx1151_defaults_less_hcd_exact(self):
+        """GFX1103_SWITCHES is the gfx1151 arch-default set (src/core/arch_defaults.cpp) minus STRATA_HCD_EXACT, which
+        copies the gfx1151 hipBLASLt table's solutions 1176 / 1177 and so does not apply beside a gfx1103 table.  The
+        engine keeps gfx1103 out of its own arch defaults, so setup writes this set."""
+        src = (ROOT / "src/core/arch_defaults.cpp").read_text(encoding="utf-8")
+        tail = src.split("gfx_arch_is_gfx1151(gcn_arch)) return t;", 1)[1]
+        block = tail.rsplit("t = {", 1)[1].split("};", 1)[0]              # the gfx1151 switch table
+        gfx1151 = dict(re.findall(r'\{"(STRATA_[A-Z0-9_]+)",\s*"([^"]+)"\}', block))
+        self.assertIn("STRATA_HCD_EXACT", gfx1151)                       # the parse found the gfx1151 block
+        self.assertEqual(setup.GFX1103_SWITCHES,
+                         {k: v for k, v in gfx1151.items() if k not in _NOT_COPIED})
+        self.assertNotIn("STRATA_HCD_EXACT", setup.GFX1103_SWITCHES)
+        for k in setup.GFX1103_SWITCHES:                                 # setup's own: a re-run refreshes them
+            self.assertIn(k, setup.SETUP_ENV)
+
+
+class Gfx1150Switches(unittest.TestCase):
+    def test_is_the_gfx1151_defaults_less_hcd_exact(self):
+        """GFX1150_SWITCHES is the gfx1151 arch-default set (src/core/arch_defaults.cpp) minus STRATA_HCD_EXACT, which
+        copies the gfx1151 hipBLASLt table's solutions 1176 / 1177 and so does not apply beside a gfx1150 table.  The
+        engine keeps gfx1150 out of its own arch defaults (src/core/arch_defaults_test.cpp), so setup writes this set."""
+        src = (ROOT / "src/core/arch_defaults.cpp").read_text(encoding="utf-8")
+        tail = src.split("gfx_arch_is_gfx1151(gcn_arch)) return t;", 1)[1]
+        block = tail.rsplit("t = {", 1)[1].split("};", 1)[0]              # the gfx1151 switch table
+        gfx1151 = dict(re.findall(r'\{"(STRATA_[A-Z0-9_]+)",\s*"([^"]+)"\}', block))
+        self.assertIn("STRATA_HCD_EXACT", gfx1151)                       # the parse found the gfx1151 block
+        self.assertEqual(setup.GFX1150_SWITCHES,
+                         {k: v for k, v in gfx1151.items() if k not in _NOT_COPIED})
+        self.assertNotIn("STRATA_HCD_EXACT", setup.GFX1150_SWITCHES)
+        for k in setup.GFX1150_SWITCHES:                                 # setup's own: a re-run refreshes them
+            self.assertIn(k, setup.SETUP_ENV)
+        self.assertIn('arch_default_env("gfx1150").empty()',
+                      (ROOT / "src/core/arch_defaults_test.cpp").read_text(encoding="utf-8"))
 
 
 class PciIds(unittest.TestCase):
@@ -247,7 +290,7 @@ class OtherChips(LinuxBase):
             self.assertFalse(setup.is_strix_halo(g), arch)
             self.assertAlmostEqual(g["vram_gb"], vram)                                # a card's VRAM is not changed
             self.assertEqual(setup.low_ram_vram(g), vram)
-            self.assertEqual(setup.amd_problem(g) is None, arch != "gfx1102", arch)
+            self.assertIsNone(setup.amd_problem(g), arch)
 
 
 class DualGpu(LinuxBase):
@@ -360,6 +403,7 @@ class WindowsZip(unittest.TestCase):
         for p in (mock.patch.object(setup, "ROOT", self.root), mock.patch.object(setup, "warn", self.warnings.append),
                   mock.patch.object(setup, "say", lambda *a, **k: None), mock.patch.object(setup, "ok", lambda *a, **k: None),
                   mock.patch.object(setup, "download", self.fake_download),
+                  mock.patch.object(setup, "engine_digest", self.fake_digest),
                   mock.patch.object(setup.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"")),
                   mock.patch.object(setup, "hip_runtime_beside_exe", lambda eng: None)):
             p.start()
@@ -369,8 +413,20 @@ class WindowsZip(unittest.TestCase):
     def fake_download(self, url, dest, label=""):
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("BUILD.json", json.dumps({"source": "prebuilt", "backend": "hip", "platform": "windows-x64",
-                                                  "version": "0.1.40", "archs": self.archs, "lib_dirs": []}))
+                                                  "version": ".".join(map(str, setup.MIN_ENGINE)), "archs": self.archs, "lib_dirs": []}))
             z.writestr(setup.EXE, "x")
+
+
+    def fake_digest(self, asset, base):
+        """The size and SHA-256 of whatever the mocked download just wrote.
+
+        The engine archive is checked against a published digest before it is unpacked, so a test that
+        mocks the download has to say what the hash is or it never reaches the part it is about. This
+        hashes the real bytes the fake download produced, so the check still runs.
+        """
+        p = self.root / "engine" / asset
+        data = p.read_bytes() if p.exists() else b""
+        return len(data), hashlib.sha256(data).hexdigest()
 
     def halo(self):
         return {"index": 0, "name": setup.AMD_NAMES["gfx1151"], "vram_gb": 52.0, "arch": "gfx1151", "uma": True,
@@ -457,6 +513,48 @@ class LowRamUsesTheCarveOutOnly(unittest.TestCase):
         # a 32 GB-RAM Strix Halo: the smallest model is not "made to fit" by counting the GPU's shared memory as extra
         self.assertFalse(setup.low_ram_fits("IQ1_M", 24.0, setup.low_ram_vram(halo)))
         self.assertTrue(setup.low_ram_fits("IQ1_M", 24.0, 40.0))                            # a 40 GB dedicated card does
+
+
+class IgpuTextIsArchExact(unittest.TestCase):
+    """The owner's rule: setup never takes one AMD iGPU for another.  gfx1103 (Radeon 780M / 760M) gets its own text,
+    never the Strix Halo (gfx1151) lines; gfx1151 keeps its."""
+
+    def gpu(self, arch, name):
+        return {"arch": arch, "name": name, "uma": True, "dedicated_gb": 2.0, "shared_gb": 30.0, "vram_gb": 32.0}
+
+    def test_gfx1103_never_gets_strix_halo_text(self):
+        for win in (False, True):
+            with mock.patch.object(setup, "WIN", win):
+                text = chr(10).join(setup.igpu_notes(self.gpu("gfx1103", "AMD Radeon 780M Graphics"), 61.0))
+            self.assertIn("gfx1103", text)
+            self.assertIn("STRATA_EXPERIMENTAL_GFX1103=1", text)
+            self.assertIn("RADEON_780M.md", text)
+            for bad in ("gfx1151", "Ryzen AI Max", "STRIX_HALO", "Recommended model"):
+                self.assertNotIn(bad, text)
+            self.assertNotIn("Strix Halo (gfx1151", text)
+            self.assertNotIn("compiled here for gfx1151", text)
+
+    def test_gfx1151_keeps_strix_halo_text(self):
+        with mock.patch.object(setup, "WIN", False):
+            text = chr(10).join(setup.igpu_notes(self.gpu("gfx1151", "AMD Radeon 8060S"), 121.0))
+        self.assertIn("Strix Halo (gfx1151, Ryzen AI Max)", text)
+        self.assertIn("compiled here for gfx1151", text)
+        self.assertIn("docs/STRIX_HALO.md", text)
+        self.assertNotIn("gfx1103", text)
+
+    def test_other_chips_get_nothing(self):
+        for a in ("gfx1150", "gfx1152", "gfx1100", "gfx1201"):
+            self.assertEqual(setup.igpu_notes(self.gpu(a, "x"), 64.0), [])
+
+    def test_no_strix_halo_model_recommendation_for_gfx1103(self):
+        g = self.gpu("gfx1103", "AMD Radeon 780M Graphics")
+        self.assertFalse(setup.strix_halo_recommends(g, 128.0))
+        self.assertTrue(setup.strix_halo_recommends(self.gpu("gfx1151", "x"), 128.0))
+
+    def test_setup_prints_notes_through_the_exact_helper(self):
+        src = Path(setup.__file__).read_text(encoding="utf-8")
+        self.assertIn("igpu_notes(gpu, ram_gb())", src)
+        self.assertNotIn("strix_halo_notes(gpu, ram_gb())", src)
 
 
 if __name__ == "__main__":

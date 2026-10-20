@@ -49,7 +49,7 @@ class KfdDetection(unittest.TestCase):
             (110001, 120, 128, "", 16 << 30),                     # gfx1101 without a product name
             (120000, 64, 129, None, 16 << 30),                    # gfx1200, no product_name file
             (120001, 128, 130, "AMD Radeon AI PRO R9700", 32 << 30),
-            (110002, 64, 131, None, 8 << 30),                     # gfx1102: listed, not supported
+            (110002, 64, 131, None, 8 << 30),                     # gfx1102: supported, unvalidated (#938)
             (100306, 4, 132, None, 512 << 20),                    # an integrated gfx1036: listed, not supported
             (110000, 192, 133, "Radeon RX 7900 XTX", 24 << 30),
         ])
@@ -59,11 +59,10 @@ class KfdDetection(unittest.TestCase):
         self.assertEqual(g[0]["name"], setup.AMD_NAMES["gfx1101"])
         self.assertEqual(g[1]["name"], setup.AMD_NAMES["gfx1200"])
         self.assertEqual(g[2]["name"], "AMD Radeon AI PRO R9700")
-        self.assertEqual(g[3]["name"], "AMD Radeon (gfx1102)")
+        self.assertEqual(g[3]["name"], setup.AMD_NAMES["gfx1102"])
         self.assertAlmostEqual(g[2]["vram_gb"], 32.0)
         ok = [x["arch"] for x in g if setup.amd_problem(x) is None]
-        self.assertEqual(ok, ["gfx1101", "gfx1200", "gfx1201", "gfx1100"])
-        self.assertIn("gfx1102", setup.amd_problem(g[3]))
+        self.assertEqual(ok, ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1100"])
         self.assertIn("gfx1036", setup.amd_problem(g[4]))
 
     def test_no_kfd(self):
@@ -429,13 +428,44 @@ class CalibrationKey(unittest.TestCase):
                 self.assertIsNone(setup.setup_calibration(cfg, hip=True))             # Windows HIP: defaults for now
 
 
-class WindowsHipVision(unittest.TestCase):
-    def test_no_cpu_encoder_on_windows(self):
-        with mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "warn", lambda *a: None):
-            self.assertEqual(setup.hip_vision("cpu"), "none")
-            self.assertEqual(setup.hip_vision("yes"), "none")
-        with mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "warn", lambda *a: None):
-            self.assertEqual(setup.hip_vision("cpu"), "cpu")
+class HipVisionWish(unittest.TestCase):
+    """AMD pictures are on by default, on Linux and Windows: the wish is "gpu" (hip_reader() settles it against the readers the
+    engine folder carries: the HIP one, else the CPU one), "cpu" when asked for, "none" for no."""
+
+    def test_wish(self):
+        for win in (True, False):
+            with mock.patch.object(setup, "WIN", win):
+                self.assertEqual(setup.hip_vision(None), "gpu")
+                self.assertEqual(setup.hip_vision("yes"), "gpu")
+                self.assertEqual(setup.hip_vision("gpu"), "gpu")
+                self.assertEqual(setup.hip_vision("cpu"), "cpu")
+                self.assertEqual(setup.hip_vision("no"), "none")
+                self.assertEqual(setup.hip_vision("none"), "none")
+                # owner decision 2026-10-18: nothing asked / yes = the CPU reader under 24 GB, the GPU reader from 24 GB; gpu / cpu are kept
+                self.assertEqual(setup.hip_vision(None, 16.0), "cpu")
+                self.assertEqual(setup.hip_vision("yes", 16.0), "cpu")
+                self.assertEqual(setup.hip_vision("yes", 23.9), "gpu")
+                self.assertEqual(setup.hip_vision(None, 32.0), "gpu")
+                self.assertEqual(setup.hip_vision("gpu", 16.0), "gpu")
+                self.assertEqual(setup.hip_vision("cpu", 32.0), "cpu")
+
+    def test_reader_settled_against_the_engine_folder(self):
+        for win, suffix in ((False, ""), (True, ".exe")):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "WIN", win),                     mock.patch.object(setup, "warn", lambda *a: None):
+                eng = Path(d)
+                (eng / ("strata-vision" + suffix)).write_bytes(b"x")
+                self.assertEqual(setup.hip_reader(eng, "gpu", {"arch": "gfx1201"})[0], "cpu")        # no HIP reader: the CPU one
+                (eng / ("strata-vision-hip" + suffix)).write_bytes(b"x")
+                mode, r = setup.hip_reader(eng, "gpu", {"arch": "gfx1201"})
+                self.assertEqual((mode, r.exe.name, r.cpu_exe.name),
+                                 ("gpu", "strata-vision-hip" + suffix, "strata-vision" + suffix))
+                (eng / "BUILD.json").write_text('{"vision_archs": ["gfx1100"]}')
+                self.assertEqual(setup.hip_reader(eng, "gpu", {"arch": "gfx1201"})[0], "cpu")        # the card is not in its build
+                self.assertEqual(setup.hip_reader(eng, "gpu", {"arch": "gfx1100"})[0], "gpu")
+                self.assertEqual(setup.hip_reader(eng, "cpu", {"arch": "gfx1100"})[0], "cpu")
+                (eng / ("strata-vision" + suffix)).unlink()
+                (eng / ("strata-vision-hip" + suffix)).unlink()
+                self.assertEqual(setup.hip_reader(eng, "gpu", {"arch": "gfx1100"})[0], "none")
 
 
 class HipRuntimeBesideExe(unittest.TestCase):
@@ -463,6 +493,115 @@ class HipRuntimeBesideExe(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             setup.hip_runtime_beside_exe(Path(d))                   # no BUILD.json (a CUDA or Linux engine)
             self.assertEqual(list(Path(d).iterdir()), [])
+
+
+class DeviceAccess(unittest.TestCase):
+    """Linux AMD: /dev/kfd and the render nodes must be openable by the user; setup warns, never refuses."""
+
+    def dev(self, d, kfd=True, nodes=("renderD128",)):
+        root = Path(d)
+        (root / "dri").mkdir()
+        if kfd:
+            (root / "kfd").write_text("")
+        for n in nodes:
+            (root / "dri" / n).write_text("")
+        return str(root)
+
+    def test_accessible_is_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(setup.amd_device_access_problem(self.dev(d), access=lambda p, m: True))
+
+    def test_no_kfd_is_not_this_problem(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(setup.amd_device_access_problem(self.dev(d, kfd=False), access=lambda p, m: False))
+
+    def test_kfd_denied_names_the_fix(self):
+        with tempfile.TemporaryDirectory() as d:
+            msg = setup.amd_device_access_problem(self.dev(d), access=lambda p, m: not p.endswith("kfd"))
+            self.assertIn("kfd", msg)
+            self.assertNotIn("renderD128", msg)
+            self.assertIn("sudo usermod -aG render,video $USER", msg)
+            self.assertIn("log out and in", msg)
+
+    def test_render_node_denied(self):
+        with tempfile.TemporaryDirectory() as d:
+            msg = setup.amd_device_access_problem(self.dev(d), access=lambda p, m: "renderD" not in p)
+            self.assertIn("renderD128", msg)
+            self.assertNotIn("/kfd", msg)
+
+    def test_engine_names_the_permission_not_another_program(self):
+        src = (Path(setup.__file__).resolve().parent / "src/program/generate.cpp").read_text(encoding="utf-8")
+        i = src.index("cannot open /dev/kfd")
+        guard = src[src.rindex("#if", 0, i):i]
+        self.assertIn("cudaGetDeviceCount", guard)
+        self.assertIn('access("/dev/kfd", R_OK | W_OK)', guard)
+        self.assertIn("STRATA_USE_HIP", guard)               # CUDA builds keep the "another program" text
+        self.assertIn("another program (or an engine that is still exiting)", src)
+
+
+class EngineLaunchEnv(unittest.TestCase):
+    """#2372: every engine program setup runs gets the ready-made HIP engine's rocm/bin on PATH, or Windows shows a
+    "hipblas.dll not found" dialog per DLL and `strata --families` prints nothing (setup then said the engine does
+    not run Qwen3.6)."""
+
+    def engine(self, tmp: Path) -> Path:
+        eng = tmp / "engine"
+        (eng / "rocm" / "bin").mkdir(parents=True)
+        (eng / "BUILD.json").write_text('{"backend": "hip", "lib_dirs": ["rocm/bin"]}', encoding="utf-8")
+        return eng
+
+    def test_engine_env_puts_rocm_bin_first(self):
+        with tempfile.TemporaryDirectory() as t:
+            eng = self.engine(Path(t))
+            with mock.patch.dict("os.environ", {"PATH": "C:\\Windows"}):
+                env = setup.engine_env(eng)
+            self.assertEqual(env["PATH"].split(setup.os.pathsep)[0], str(eng / "rocm" / "bin"))
+            self.assertTrue(env["PATH"].endswith("C:\\Windows"))
+
+    def test_engine_without_lib_dirs_keeps_the_environment(self):
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.dict("os.environ", {"PATH": "/usr/bin"}):
+                self.assertEqual(setup.engine_env(Path(t))["PATH"], "/usr/bin")
+
+    def test_families_probe_runs_with_that_env(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"], seen["env"] = cmd, kw.get("env")
+            return mock.Mock(stdout="qwen4exp qwen35moe\n")
+        with tempfile.TemporaryDirectory() as t:
+            eng = self.engine(Path(t))
+            with mock.patch.object(setup.subprocess, "run", fake_run):
+                names = setup.engine_families(eng)
+            self.assertEqual(names, {"qwen4exp", "qwen35moe"})
+            self.assertEqual(seen["cmd"][1], "--families")
+            self.assertEqual(seen["env"]["PATH"].split(setup.os.pathsep)[0], str(eng / "rocm" / "bin"))
+
+    def test_device_probe_runs_with_that_env(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["env"] = kw.get("env")
+            return mock.Mock(returncode=0, stdout="device 0: AMD Radeon RX 7900 XT\n  arch gfx1100, 20.0 GiB, wave32\n")
+        with tempfile.TemporaryDirectory() as t:
+            eng = self.engine(Path(t))
+            probe = eng / ("strata-device.exe" if setup.WIN else "strata-device")
+            probe.write_text("x")
+            with mock.patch.object(setup.subprocess, "run", fake_run),                     mock.patch.object(setup, "hip_runtime_beside_exe", lambda d: None):
+                found = setup.hip_devices(probe)
+            self.assertEqual(found[0]["arch"], "gfx1100")
+            self.assertEqual(seen["env"]["PATH"].split(setup.os.pathsep)[0], str(eng / "rocm" / "bin"))
+
+
+class TdrPointer(unittest.TestCase):
+    def test_setup_points_windows_gfx12_to_the_entry(self):
+        src = Path(setup.__file__).read_text(encoding="utf-8")
+        self.assertIn('WIN and str(gpu.get("arch") or "").startswith("gfx12")', src)
+        doc = (Path(setup.__file__).resolve().parent / "docs/TROUBLESHOOTING.md").read_text(encoding="utf-8")
+        self.assertIn("Windows AMD: the driver resets", doc)
+        for env in ("STRATA_PF_STEP_SYNC", "STRATA_KV_HOST_DMA"):
+            self.assertIn(env, doc)
+            self.assertIn(env, (Path(setup.__file__).resolve().parent / "src/prefill/prefill.cpp").read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

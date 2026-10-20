@@ -29,6 +29,7 @@
 
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool_plan.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -61,6 +62,9 @@ struct ExpertJobMulti {
     float* out[MAXT] = {};
     /// Plan v0.3 P6: a native pack's activations (the layer's `vec_dot_type`), one per token.
     const void* nact[MAXT] = {};
+    /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
+    /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
+    const NativeFmt* fmt = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has
@@ -78,15 +82,38 @@ struct CpuTopology {
     int e_cores = 0;                ///< Efficient cores
     std::vector<int> worker_cores;  ///< Ordered CPU IDs; on Windows, group * 64 + processor within the group
     int host_core = -1;             ///< Logical core reserved for host thread
+    /// SMT siblings of `worker_cores`, in the same order, with the host core's own sibling last: where a
+    /// pool asked for MORE workers than there are physical cores pins the extras (see `ExpertPool::worker_cpu`).
+    /// Empty where the topology cannot name the siblings (Windows today, a container without sysfs): an extra
+    /// worker is then unpinned, which is what every extra worker did before this list existed.
+    std::vector<int> overflow_cores;
+    int host_sibling = -1;          ///< The host core's SMT sibling (-1: none), the logical processor `Sibling` takes
+    /// For the default worker count (pool_plan.hpp): the CPU package (socket) of each worker core (parallel to
+    /// `worker_cores`, -1: not known) and of the host core, the logical processors the process may use, whether the
+    /// OS told physical cores from SMT siblings, and the container's CPU quota (0: none).  On a multi-socket CPU the
+    /// host's package comes first in `worker_cores`.
+    std::vector<int> worker_package;
+    int host_package = -1;
+    int logical = 0;
+    bool layout_known = true;
+    double cpu_quota = 0;
 };
 
+/// The description plan_pool_workers() takes, from a detected topology.
+PoolPlanInput pool_plan_input(const CpuTopology& topo);
+/// The CPUs a container quota allows (cgroup v2 cpu.max / v1 cfs quota), 0 when none or not Linux.
+double container_cpu_quota();
+
 /// Which core the host thread - the layer loop that spins on the GPU's flags - takes when `skip_first` reserves one
-/// (--host-core first|last, STRATA_HOST_CORE).  `First` is the layout the pool has always used.  `Last` (eddoursul's
-/// fork, F12) puts the host on the last physical core and lets the workers have the first: Windows sends a GPU's
-/// interrupts to one logical processor, usually the first, and every copy that lands raises one (~13 us in the ISR
-/// and a DPC), which delays a spinning host there.  The placement changes no result, only where threads run.  A hybrid
-/// CPU keeps `First` (its first core is the best P-core).
-enum class HostCore { First, Last };
+/// (--host-core first|last|sibling, STRATA_HOST_CORE).  `First` is the layout the pool has always used.  `Last`
+/// (eddoursul's fork, F12) puts the host on the last physical core and lets the workers have the first: Windows sends
+/// a GPU's interrupts to one logical processor, usually the first, and every copy that lands raises one (~13 us in the
+/// ISR and a DPC), which delays a spinning host there.  The placement changes no result, only where threads run.  A
+/// hybrid CPU keeps `First` under `Last` (its first core is the best P-core).  `Sibling` keeps the host on that first
+/// core but on its other hardware thread: the interrupts stay on the first logical processor, no worker shares the
+/// core (the workers take one logical processor per core), and it applies to hybrid CPUs too.  Without an SMT sibling
+/// it is `First`.
+enum class HostCore { First, Last, Sibling };
 void set_host_core(HostCore where);
 HostCore host_core_setting();
 
@@ -148,7 +175,9 @@ public:
     /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
     /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
     explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true,
-                        PoolAffinity affinity = PoolAffinity::All);
+                        PoolAffinity affinity = PoolAffinity::All, int tasks = 0);
+    /// Batched row phases: 0 keeps three tasks per participating thread; explicit counts are capped by rows.
+    static constexpr int kMaxTasks = 4096;
     /// The watchdog's view of the pool (issue #31): the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -156,6 +185,17 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
+    /// The logical processor worker `i` is pinned to: `worker_cores[i]` while there is a physical core, then
+    /// `overflow_cores[i - worker_cores.size()]` (an SMT sibling: one pool thread per logical processor), and
+    /// -1 - the OS places it - once both lists are exhausted.  A pool of `worker_cores.size()` workers or
+    /// fewer therefore lands exactly where it did before `overflow_cores` existed.  Reported at startup so a
+    /// --pool-workers sweep can be read back: which CPU each worker actually took, not just how many were asked.
+    int worker_cpu(int i) const;
+    /// What bounded the default worker count (pool_plan.hpp; "" when a count was configured), the physical cores
+    /// and logical processors counted - for the start-up line.
+    const char* plan_limit() const { return plan_limit_; }
+    int plan_cores() const { return plan_cores_; }
+    int plan_logical() const { return plan_logical_; }
     /// Whether the host thread also drains.  Reported at startup, because "the engine adapts to the machine it
     /// is on" is only true if the engine says which adaptation it took.
     bool host_works() const { return host_works_; }
@@ -165,6 +205,11 @@ public:
     int p_threads() const { return topo_.p_threads; }
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
+    /// The calling thread's affinity as captured by the constructor, before any worker was created.  A caller
+    /// that builds an asynchronous CPU submitter can hand this to `restore_thread_affinity` so the new thread
+    /// starts from the submitter's allowed CPUs rather than inheriting a GPU driver's single-core pin.
+    /// `valid` is false when the capture failed, which `restore_thread_affinity` treats as a no-op.
+    const ThreadAffinity& submission_affinity() const { return submission_affinity_; }
 
     /// Publish `n` jobs, then block until every one has been claimed AND every worker has parked.
     /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
@@ -179,8 +224,30 @@ public:
     /// Plan v0.3 P6: `run_split` for multi-token jobs (at most `kMaxSplitMulti`); the rows of each expert are
     /// read once for all of its tokens.
     void run_split_multi(ExpertJobMulti* jobs, int n);
-    /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
+    /// Native multi-token batches can be submitted by concurrent prefill stages. The complete
+    /// call is serialized, including every scratch-buffer subbatch and its quantization.
+    /// Other pool methods and destruction must not overlap these calls.
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+
+    /// The activation rows a native CPU prefill stage must quantize before `run_split_multi_native`,
+    /// described so the pool can spread them across its threads instead of the submitting thread doing
+    /// them serially. `need` is one byte per row (non-zero: the CPU's experts read that row). `actq`
+    /// receives the Q2_0 activation for a `q2_native_kernels(gu_type)` layer, `nact` the packed native
+    /// activation (`kNativeActBytes` per row) otherwise. Every buffer is the caller's and must outlive
+    /// the call.
+    struct ActRows {
+        const float* x;      ///< `n_rows * n_embd` row-major activations
+        const char* need;    ///< `n_rows` flags; a zero row is skipped
+        int64_t n_rows;
+        int n_embd;
+        ActQ* actq;          ///< the Q2_0 destination, one entry per row
+        uint8_t* nact;       ///< the native destination, `kNativeActBytes` per row
+    };
+    /// Quantize `rows` across the pool's threads with the same per-row kernels and destinations as the
+    /// submitting thread's serial loop. Serialized against the other native batch entry points by the
+    /// same lock, and exclusive in the same sense as `run_split_multi_native`: other pool methods and
+    /// destruction must not overlap it, and `rows` and everything it points at must live through the call.
+    void quant_act_rows(const NativeFmt& f, const ActRows& rows);
     static constexpr int kMaxSplitMulti = 96;
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -217,6 +284,8 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
 private:
+    int phase_tasks(int64_t rows) const;
+    int tasks_ = 0;
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
@@ -230,7 +299,11 @@ private:
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
 
+    std::mutex native_batch_mutex_;
     int n_ = 0;
+    const char* plan_limit_ = "";
+    int plan_cores_ = 0;
+    int plan_logical_ = 0;
     bool host_works_ = true;
     ExpertJob* jobs_ = nullptr;
     int njobs_ = 0;
@@ -291,7 +364,9 @@ private:
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
+    const ActRows* arows_ = nullptr;   // mode 7: the row batch `quant_act_rows` is quantizing
     std::vector<SplitBufMulti> split_multi_;
+    ThreadAffinity submission_affinity_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

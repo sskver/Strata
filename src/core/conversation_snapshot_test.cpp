@@ -152,6 +152,26 @@ void full_session(int fmt, int mode, int experts) {
     fill(177);
     check(conversation_snapshot_save(b,view,ss,g,draft.state,err),"capture complete B");
     {
+        // The session has advanced to B. Demotion must use the saved recurrent
+        // state at the older checkpoint, not B's current recurrent state.
+        const auto& historical = a.checkpoints[0];
+        const std::vector<ConversationCheckpoint> none;
+        const ConversationView old_view{historical.ids, historical.imgs, none, true, &historical};
+        SavedConversation archived;
+        check(conversation_snapshot_save(archived, old_view, ss, g, draft.state, err),
+              "demote a historical checkpoint with authoritative positional backing");
+        check(conversation_snapshot_restore(archived, ss, g, draft.state, err) == ConversationRestore::restored,
+              "restore the demoted checkpoint");
+        ConversationCheckpoint actual;
+        actual.ids = historical.ids;
+        check(conversation_checkpoint_save(actual, ss, g, err), "read back restored historical state");
+        check(actual.gdn == historical.gdn && actual.ple == historical.ple &&
+              actual.tails == historical.tails && actual.dead == historical.dead &&
+              actual.block_pos == historical.block_pos,
+              "historical restore recovers every recurrent state, not the later session state");
+        fill(177);
+    }
+    {
         // disk save path: metadata + streamed K/V give the same file as the captured image
         SavedConversation meta;
         std::vector<SessionKvSource> sources;
@@ -193,6 +213,37 @@ void full_session(int fmt, int mode, int experts) {
           restored.live.dead==a.live.dead && restored.live.block_pos==a.live.block_pos &&
           equal(restored.kv[0],a.kv[0]) && equal(restored.kv[1],a.kv[1]),"whole-session A/B/A exactness including spare key");
     check(ss.ple_prev[0]==64 && ss.ple_prev[1]==65,"PLE token window reconstructed");
+    {
+        // A shared prefix (ConversationCache::fork): the K/V of A's first tokens and A's checkpoint there, A
+        // untouched - the same bytes as restoring A whole and rewinding to that checkpoint
+        const int64_t at = (int64_t) a.checkpoints[0].ids.size();
+        check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A whole");
+        check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"rewind it to its checkpoint");
+        ConversationKv want_main,want_draft,got_main,got_draft;
+        ConversationCheckpoint want_state,got_state;
+        want_state.ids=got_state.ids=a.checkpoints[0].ids;
+        check(conversation_kv_save(want_main,main.state,g,at,true,err) &&
+              conversation_kv_save(want_draft,draft.state,g,at,false,err) &&
+              conversation_checkpoint_save(want_state,ss,g,err),"capture the rewound prefix");
+        fill(201);   // another conversation in the session
+        const SavedConversation untouched=a;
+        check(conversation_snapshot_restore_prefix(a,(int64_t)a.live.ids.size()+1,ss,g,draft.state,err)==
+                  ConversationRestore::invalid &&
+              conversation_snapshot_restore_prefix(a,0,ss,g,draft.state,err)==ConversationRestore::invalid,
+              "a prefix outside the image is refused");
+        check(conversation_snapshot_restore_prefix(a,at,ss,g,draft.state,err)==ConversationRestore::restored,
+              "restore A's prefix only");
+        check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"mount the checkpoint over it");
+        check(conversation_kv_save(got_main,main.state,g,at,true,err) &&
+              conversation_kv_save(got_draft,draft.state,g,at,false,err) &&
+              conversation_checkpoint_save(got_state,ss,g,err),"capture the borrowed prefix");
+        check(equal(got_main,want_main) && equal(got_draft,want_draft),
+              "borrowed K/V equals the whole restore's prefix");
+        check(got_state.gdn==want_state.gdn && got_state.ple==want_state.ple && got_state.tails==want_state.tails &&
+              got_state.dead==want_state.dead && got_state.block_pos==want_state.block_pos,"the same running state");
+        check(untouched.live.ids==a.live.ids && equal(untouched.kv[0],a.kv[0]) && equal(untouched.kv[1],a.kv[1]),
+              "the parked image is unchanged");
+    }
     for (int64_t dirty : {65, 3, 0}) {
         check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore growth fixture base");
         ConversationKvReuse reuse{a.kv,65,dirty};
@@ -208,8 +259,19 @@ void full_session(int fmt, int mode, int experts) {
         check(conversation_snapshot_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
         size_t peak=0,reused=0;
         check(conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.state,peak,err),"admit incremental capture peak");
+        // The retained K/V is adopted and the checkpoints are adopted by reference: only the
+        // allocations on top of what `a` already holds are new physical RAM, and the admission
+        // (peak minus the retained capacity it already counts) has to cover them.
+        const size_t retained=reuse.bytes();
+        ConversationLedger held;
+        for (const auto& layer : a.kv) held.adopt(layer);
+        for (const auto& c : checkpoints) held.adopt(c);
         check(conversation_snapshot_save(incremental,view,ss,g,draft.state,err,std::move(reuse),&reused),"capture with retained pages");
-        check(incremental.bytes() <= peak,"incremental allocation stays within admitted bound");
+        size_t fresh_bytes=0;
+        incremental.visit_allocations([&](const void* allocation,size_t bytes){
+            if (!held.holds(allocation)) fresh_bytes+=bytes; });
+        check(peak>=retained && fresh_bytes<=peak-retained,
+              "the capture's new physical allocation stays within the admitted bound");
         check(incremental.live.gdn==fresh.live.gdn && incremental.live.ple==fresh.live.ple &&
               incremental.live.dead==fresh.live.dead && equal(incremental.kv[0],fresh.kv[0]) &&
               equal(incremental.kv[1],fresh.kv[1]),"incremental capture equals full capture after growth or rewind");
@@ -252,9 +314,17 @@ void full_session(int fmt, int mode, int experts) {
         size_t peak=0,reused=0;
         check(conversation_snapshot_save(fresh,view,ss,g,nullptr,err),"full stage capture reference");
         check(conversation_snapshot_capture_bytes(reuse,view,ss,g,nullptr,peak,err),"admit an incremental stage capture");
+        const size_t retained=reuse.bytes();
+        ConversationLedger held;
+        for (const auto& layer : stage.kv) held.adopt(layer);
+        for (const auto& c : checkpoints) held.adopt(c);
         check(conversation_snapshot_save(incremental,view,ss,g,nullptr,err,std::move(reuse),&reused),"incremental stage capture");
-        check(reused>0 && incremental.bytes()<=peak && equal(incremental.kv[0],fresh.kv[0]) &&
-              incremental.live.gdn==fresh.live.gdn,"an incremental stage capture reuses pages and equals a full one");
+        size_t fresh_bytes=0;
+        incremental.visit_allocations([&](const void* allocation,size_t bytes){
+            if (!held.holds(allocation)) fresh_bytes+=bytes; });
+        check(reused>0 && peak>=retained && fresh_bytes<=peak-retained &&
+              equal(incremental.kv[0],fresh.kv[0]) && incremental.live.gdn==fresh.live.gdn,
+              "an incremental stage capture reuses pages within the admitted bound and equals a full one");
         SavedConversation split_image=stage;
         split_image.stage_images.push_back(stage);
         check(!conversation_snapshot_validate(split_image,ss,g,draft.state,err),
@@ -304,6 +374,73 @@ int main() {
             cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
+            if (upto >= 9 && upto < 96) {
+                const int64_t anchor = (upto / 2 / 4) * 4;
+                f.fill_after(91, anchor);
+                bool same = false;
+                check(conversation_kv_prefix_matches(a, f.state, f.g, upto, index, same, err) && !same,
+                      "rewritten reply cells invalidate the terminal state");
+                check(conversation_kv_prefix_matches(a, f.state, f.g, anchor, index, same, err) && same,
+                      "rewritten reply cells do not invalidate earlier historical checkpoints");
+                ConversationKv incremental = a, fresh;
+                size_t reused = 0;
+                check(conversation_kv_save(fresh, f.state, f.g, upto, index, err) &&
+                      conversation_kv_save(incremental, f.state, f.g, upto, index, err, anchor, &reused),
+                      "replace rewritten reply cells in the existing backing");
+                check(reused > 0 && equal(incremental, fresh),
+                      "suffix replacement retains historical pages and equals a full capture");
+                f.fill(13);
+            }
+            if (upto > 0 && upto % 4) {
+                bool same = false;
+                const size_t per = f.sizes[0] / size_t(f.state.max_cells * f.g.n_head_kv);
+                const size_t page = size_t(upto / 4) * 4 * f.g.n_head_kv * per;
+                const size_t head = size_t(f.g.n_head_kv - 1) * 4 * per;
+                cuda_check(cudaMemset(static_cast<uint8_t*>(f.sources[0]) + page + head + size_t(upto % 4) * per,
+                                     99, per));
+                check(conversation_kv_prefix_matches(a, f.state, f.g, upto, index, same, err) && same,
+                      "unused cells in a partial multi-head page do not invalidate the prefix");
+                cuda_check(cudaMemset(static_cast<uint8_t*>(f.sources[0]) + page + head + size_t(upto % 4 - 1) * per,
+                                     99, per));
+                check(conversation_kv_prefix_matches(a, f.state, f.g, upto, index, same, err) && !same,
+                      "the last live cell of the last head participates in exact prefix validation");
+                f.fill(13);
+            }
+            if (upto > 4 && upto < 96) {
+                ConversationCache cache(1 << 24, 4);
+                SavedConversation archive;
+                archive.live.ids.resize(upto, 1);
+                archive.checkpoint_archive = true;
+                archive.unchanged_tokens = upto;
+                archive.kv.push_back(a);
+                check(cache.put(std::move(archive)), "park branch before full prefill");
+                cache.limit_reuse(0);
+                ConversationCheckpoint next;
+                next.ids.resize(upto + 1, 1);
+                const auto match = cache.archive_for(next, true);
+                check(match.tokens == upto, "full prefill keeps the matching archive discoverable");
+                auto previous = cache.take(match.index);
+                bool same = false;
+                check(conversation_kv_prefix_matches(previous.kv[0], f.state, f.g, upto, index, same, err) && same,
+                      "exact prefix validation recovers archive reuse after a full prefill");
+                size_t reused = 0;
+                ConversationKv fresh;
+                check(conversation_kv_save(fresh, f.state, f.g, upto + 1, index, err),
+                      "capture full-prefill continuation reference");
+                check(conversation_kv_save(previous.kv[0], f.state, f.g, upto + 1, index, err, upto, &reused),
+                      "append to recovered archive");
+                check(reused > 0 && equal(previous.kv[0], fresh),
+                      "recovered append retains pages and equals a fresh capture");
+                previous.checkpoints.push_back(std::move(previous.live));
+                previous.live = next;
+                previous.unchanged_tokens = upto + 1;
+                check(cache.put(std::move(previous)) && cache.size() == 1 && cache.evictions() == 0,
+                      "full-prefill continuation grows one archive without a spill");
+                f.fill(177);
+                check(conversation_kv_prefix_matches(a, f.state, f.g, upto, index, same, err) && !same,
+                      "matching tokens do not authorize reuse of different K/V bytes");
+                f.fill(13);
+            }
             f.fill(177);
             check(conversation_kv_save(b,f.state,f.g,upto,index,err),"save B");
             check(upto==0 || !equal(a,b),"fixture changes state");
