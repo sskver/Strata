@@ -44,6 +44,14 @@ select "old" kernels everywhere: which kernel runs is decided per architecture w
 All three are bitwise the kernels they replace; on a V100-SXM2 they take a verify window's GPU work from 22.8 to 21.2 ms
 ([bench/results/2026-10-07-v100-decode-kernels](../bench/results/2026-10-07-v100-decode-kernels/README.md)).
 
+## Setup default for UD-Q4_K_XL
+
+On sm_70, the FP16 prompt path returns non-finite logits (#879) from layer 0 for `UD-Q4_K_XL`. The first non-finite
+values are in the down projection, which uses Q5_1 in this file. The K-quant MMQ kernels give finite output for this
+file. Therefore, setup writes `STRATA_MMQ_KQ=1` for this file on the CUDA 12 engine only. CUDA 13 and HIP keep the flag
+opt-in. `UD-IQ4_XS` keeps the FP16 path because its down projection is IQ4_NL; its default does not change. Run setup
+again to add the entry to an existing config.
+
 ## Measured
 
 One V100-PCIE-32GB, i9-7960X, Unsloth `UD-IQ4_XS` (not a setup model), int8 KV, MTP `--spec 2`; prompt read speed of random-word prompts, tokens/s,
@@ -89,11 +97,15 @@ native expert mode 8, and latency-hidden HC up projection on Volta.
 The interleaved 2-4 column matvec with a Volta rows table and the
 latency-hidden norm/up are bitwise the default kernels' output (GPU work
 per verify window 22.8 -> 21.2 ms on a V100-SXM2 in the contributor's
-measurement); they become the default once the contributor has confirmed
-them on a V100 with the 0.1.41 code. The individual settings
-`STRATA_MMVQ_IL`, `STRATA_EXP_MODE`, and `STRATA_GR_FAST` take precedence.
-Without the master setting, Volta retains the previous decode selection
-(what 0.1.40.3 ran).
+measurement). The Volta defaults table now selects this master setting.
+The individual settings `STRATA_MMVQ_IL`, `STRATA_EXP_MODE`, and
+`STRATA_GR_FAST` take precedence. Set `STRATA_SM70_TABLE=0` to select
+the previous decode path explicitly.
+
+The Volta defaults also select `STRATA_DEQUANT_WIDE=1`. This setting uses
+the existing vector-store dequantization kernels. The CUDA parity test
+checks that their output is bitwise equal to the narrow kernels.
+Set `STRATA_DEQUANT_WIDE=0` to select the narrow control.
 
 Set `STRATA_EMB_REUSE_ACCOUNT=1` to let the prompt planner use the embedding
 buffer space reused by half outputs. Default accounting remains conservative.
@@ -152,8 +164,15 @@ ports and the changes that do not apply to Volta.
 - `STRATA_ROUTE_RESIDENT=1` selects resident-biased routing. Its route swap now
   uses one warp per token. The option remains off by default.
 - Linux CUDA can overlap adaptive expert copies with the next decode window.
-  Layer splits remain excluded. Use `STRATA_ADAPT_OVERLAP=0` to turn it off.
+  Layer splits remain excluded. On one Volta card the option is now on by
+  default (`STRATA_SM70_PERF=0` or `STRATA_ADAPT_OVERLAP=0` turns it off).
   Resident RAM sources require `STRATA_ADAPT_OVERLAP_RESIDENT=1`.
+- In the normal serial serve path, an implicit adaptive-copy count can grow
+  from 96 to 384 swaps. Counts above 96 must fit half of the recent verify
+  work time at the measured host-to-device rate. The legacy minimum is 96,
+  also when a valid measurement is not available. An explicit `--adapt-swaps N`
+  fixes the count; `0` disables the copies. The time-based count can change
+  cache residency between runs. It does not guarantee identical token IDs.
 - The automatic route tail skip stays off at 90% expert-cache residency or
   more. `STRATA_TAIL_SKIP_MAX_CACHED` changes this limit. An explicit
   `STRATA_ROUTE_TAIL_SKIP` takes precedence.
@@ -162,6 +181,92 @@ ports and the changes that do not apply to Volta.
 
 These controls do not establish a speed gain for every V100 configuration.
 See the [verification report](../benchmarks/v100-upstream-v0.1.43-2026-10-11.md).
+
+## The measured Volta profile (2026-10-20)
+
+This section is the fork's own measurement on a dual V100 PCIe 16 GB rig (GPU 0 on a PCIe 3.0
+**x4** link, GPU 1 on **x16**, a Ryzen 5 3600 with six cores, 94 GiB of RAM), the IQ3_S pack,
+the 524,288-token context, the int8 KV cache, the MTP draft, the layer split `16` and
+`--pipeline-windows 2`. The raw arms and the method are in
+[the report](../bench/results/2026-10-20-v100-sm70-speed-stack/README.md).
+
+### Layer-split prompt path: keep the 8,192-token chunk
+
+`STRATA_PREFILL_TIMING=1` shows where a prompt chunk goes. On that rig one 8,192-token chunk
+costs about 2.1 s of PCIe pass over the experts and about 1.96 s of compute, and the chunk
+takes 3.9 s: the rig's b/a is about 8,800 tokens.
+
+- A **bigger** chunk borrows more of the expert cache for its buffers, so the cache holds fewer
+  experts and the PCIe pass grows: `auto:16384` fell back to 10,240 tokens and read the
+  32,768-token prompt 7.5 % slower (1,607 against 1,736 tok/s).
+- A **smaller** chunk pays the fixed pass again for every chunk: 4,096 tokens read it 23 %
+  slower, 2,048 tokens 54 % slower.
+- A **deeper streamed ring** prefetches further over PCIe but is VRAM the expert cache does not
+  keep: 384 slots and 512 slots both read the same prompt no faster than 192.
+
+These measurements apply to the layer-split configuration. Keep its 8,192-token
+ceiling. The automatic single-card rule below does not apply to a layer split.
+
+One card is different. A native pack with an arena loaded whole in RAM can use
+16,384-token chunks on one Volta card. Mapped arenas, shared file-backed arenas
+and resident complements keep the previous ceiling.
+The startup VRAM plan prices those buffers with the same loan cap, the 128-slot floor and the
+low-RAM check, and the rule keeps 8,192 when the available RAM does not cover the larger loan
+plus 6 GiB. An explicit `--prefill N`, `auto:N` or `STRATA_PREFILL_AUTO_MAX` is not changed.
+`STRATA_SM70_CHUNK=0` keeps 8,192 and `STRATA_SM70_CHUNK=1` takes 16,384 anyway. A larger chunk
+changes the prompt path's rounding, so a prompt's residual bits can differ from an 8,192 chunk
+(the same caveat the general 16,384 option has on CUDA).
+
+### The decode window waits on three things, and the profile names them
+
+`STRATA_VERIFY_PROFILE=1` prints the GPU's own stamps per window. On the rig above one
+verify window (2.4 to 2.5 tokens) takes about 40 ms, and the second stage's time is:
+
+| Stamp | What it waits for | Stage 1 (ms per window) |
+| --- | --- | ---: |
+| the dense projections, the head, the VRAM experts | the real work | about 20 |
+| `waitB` | the PCIe share of the missed experts, copied into the staging buffer inside the layer's chain | 6.5 - 8.0 |
+| `waitCPU` | the CPU pool's rows for the layer | 4.2 - 5.2 |
+| `waitA` | the host's plan for the layer (the doorbell handshake) | 1.4 - 1.6 |
+
+A decode rate of about 70 tok/s against a bandwidth floor of roughly 10 ms per window is not a
+bandwidth problem: it is these three waits, and the PCIe traffic behind `waitB` (about 82 MiB
+per window for the missed experts, plus about 45 MiB for the adaptive tier's swaps).
+
+The candidates measured on this rig did not move it: upstream's six- and thirteen-switch Volta
+stacks, `--pcie-mode dma` (worse: the DMA's landing signal is a host callback, and the callback's
+latency on a six-core host is larger than the copy it waits for), `--pcie-frac 0`,
+`--pool-workers 10`, `--adapt-swaps 24`, `--adapt-every 8` and `--adapt-every 0` were all
+inside the noise of two baseline arms.
+
+### The DMA path with the device-raised flag
+
+`--pcie-mode dma` copies the PCIe share of the missed experts on a second stream, beside the layer's
+compute, so the wait the copy kernel causes inside the layer's chain disappears. Its landing signal is a
+one-thread kernel on the copy stream: the kernel runs after the copy (the stream orders them) and writes the
+mapped flag with a system fence, so the graph that spins on the flag sees the value without the host calling
+into the driver inside a window. The engine already uses the same pattern for the split hand-off and for the
+doorbell.
+
+On the rig above: **15.39 / 15.79 ms per token with the copy kernel, 14.58 / 14.53 with the DMA path**
+(-6.6 %), and 66.5 / 65.8 against 72.9 / 70.2 pooled tok/s (+8.1 %). The path with the old host callback
+measured 19.07 ms per token.
+
+**The default stays the copy kernel.** The DMA path queues a copy to a card whose window spins on a host
+flag, and that is the pattern of upstream issue #31 (a copy that blocks in the driver until the window ends).
+The device-raised flag removes the host callback from the window; the host's `cudaMemcpyAsync` remains, so the
+pattern is not gone. Use it with the stall watchdog (`STRATA_WATCHDOG_S=300`) as the backstop.
+
+### The Volta defaults table
+
+`src/core/nv_defaults.cpp` has a table per architecture for the switches that are **bitwise
+the default engine's output** and faster on that card. The sm_70 table holds the Volta
+master switch (`STRATA_SM70_TABLE=1`: the interleaved dense table, the expert mode 8 layout
+and the latency-hidden hyper-connection up projection) and
+`STRATA_DEQUANT_WIDE=1` for native weight conversion.
+`STRATA_SM70_PERF=0` turns the table off. A setting supplied by the user
+always takes precedence. The measured service profile is in
+[service/strata-v100.service.d](../service/strata-v100.service.d/README.md).
 
 ## Dual-PCIe pipeline service profile
 
@@ -380,16 +485,376 @@ confirm which one is defective.
 Finite cache budgets still limit history. A checkpoint that both L2 and L3
 have evicted is not available for reuse. The engine must process that prefix
 again.
+
+## Incremental time to first output
+
+The engine saves an input checkpoint before it changes the prompt state.
+The new path captures this state on the GPU. It copies the state to host
+memory after the first output window is flushed. The cache receives the
+same input checkpoint before the request finishes.
+
+`STRATA_INPUT_ANCHOR_DEFER=0` selects the synchronous control path.
+Prefill-only requests keep the synchronous path. A failed GPU snapshot
+allocation also uses that path while the input state is still unchanged.
+The serial loop reuses its existing snapshot. The two-stage pipeline uses
+about 113 MiB of temporary GPU memory across both stages. It releases this
+memory after the host copy.
+
+The measured service profile also enables `STRATA_CKPT_POOL=1` and
+`STRATA_CKPT_THREADS=1`. These settings reuse checkpoint storage and copy
+the stage checkpoints in parallel. They do not change the KV capacity,
+KV format, or model quantization.
+
+See the [2026-10-21 TTFT report](../benchmarks/v100-incremental-ttft-2026-10-21.md).
+It measures client-observed streaming output, not full response time.
+The copy still occurs during the request. Do not interpret a lower
+prompt time as an equal increase in decode throughput.
+
+### Expert cache admission after prefill
+
+`STRATA_PREFILL_PROMOTE=N` permits up to `N` expert replacements per stage
+when prefill returns a cache loan. The engine default is `0` (off).
+The measured service profile selects `2048`. This setting
+keeps frequently used experts in GPU slots that later loans do not use.
+It replaces less-used experts in the same layer. Route counts reset for
+each new loan.
+
+Each replacement first copies the cold expert to a loan slot on the GPU.
+It then copies the hot expert from host memory into the stable slot.
+The host-copy budget and GPU cache capacity do not increase. Cache maps
+change only after these copies finish. Failed preconditions leave the
+maps unchanged.
+
+This path requires a full host arena and no batch slots. It is off with
+a RAM complement, a peer or helper tier, `STRATA_PREFILL_HELP`, a remote
+tier, or a prefill head alias. The engine logs the reason when it rejects
+an explicit setting.
+Growable KV is supported. Entries with inconsistent active slot maps
+are skipped.
+
+This option changes expert placement. Existing resident-aware routing
+and CPU/GPU rounding can change the model output. It does not change
+expert weights, model quantization, KV format, or KV capacity.
+
+See the [cache admission and dequantization report](../benchmarks/v100-prefill-cache-admission-2026-10-21.md)
+for the measured read counts, four-arm TTFT results, and full-request costs.
+
+## Smaller prompt buffers and batched draft K/V
+
+`STRATA_PF_WMMA_LEAN=1` removes unused gathered FP16 input rows,
+FP16 expert intermediates, and the fallback dequantization ring on the
+direct Volta WMMA path. The expert products already read the original
+input through row indices. The option also skips the unused gather.
+It leaves the executed expert kernels and their arithmetic unchanged.
+
+This is opt-in. It requires `STRATA_PF_WMMA=1`, compute capability 7.0,
+and a native pack whose every layer has a supported direct WMMA format.
+Other devices and packs keep the existing allocation. The input and
+intermediate buffers needed by other expert paths remain unchanged.
+
+Measured on 2026-10-25: two Tesla V100-PCIE-16GB at 175 W, PCIe Gen3
+x4/x16, Ryzen 5 3600, IQ3_S, INT8 KV, 524288-token capacity, split 16,
+spec 4, pipeline windows 2, and 8192-token prompt chunks. With lean
+buffers, each stage's prompt loan fell from 3.24 to 2.73 GiB.
+CUDA0 borrowed 1561 rather than 1845 cache slots; CUDA1 borrowed
+1381 rather than 1640. The cache capacity itself did not change.
+
+Two cold prompts per size, in off/on/off restart order, gave these
+median prompt times. Both arms used batched draft K/V:
+
+| Prompt tokens | Lean off | Lean on | Lean off again |
+| ---: | ---: | ---: | ---: |
+| 2048 | 1933.0 ms | 1914.0 ms | 1934.9 ms |
+| 8192 | 5258.6 ms | 5082.9 ms | 5270.1 ms |
+| 32768 | 14340.9 ms | 14066.4 ms | 14363.8 ms |
+
+The prompt throughput gain was about 3.5% at 8K and 2.0% at 32K.
+The 2K difference was small. This is not a decode-speed claim:
+256-token decode medians at 8K were 107.5/97.4/103.4 tok/s.
+Answers and draft acceptance varied, including between control restarts.
+There is no bitwise-output or quality-equivalence claim. Smaller loans
+change expert placement, and the service uses residency-biased routing.
+
+A second lean-on restart with a 512-token output cap reproduced the
+prompt times (5086.1 ms at 8K, 14058.8 ms at 32K). Its matched
+lean-off control read those prompts in 5279.2 and 14363.2 ms.
+Decode at 8K was 121.7 tok/s on versus 119.7 off, but the two
+2K samples were slower with lean buffers (80.0/118.6 versus
+101.5/122.8 tok/s). One 32K control ended at EOS after 440 tokens.
+Keep this option off for the daily service until its short-prompt
+decode tradeoff is acceptable for the workload. It is a measured
+long-prefill option, not a general speed default.
+
+The existing `STRATA_SPLIT_MTP_BATCH=1` option separately improved
+prompt time on the installed engine. Its off/on/off medians were
+5524.5/5265.4/5538.0 ms at 8K and
+15383.4/14348.5/15423.7 ms at 32K. It changes draft K/V arithmetic
+and requires a restart. See [the split-draft requirements](MULTI_GPU.md).
+Do not interpret either prefill improvement as an equal decode gain.
+
+The [measurement rows](../benchmarks/v100-prefill-2026-10-25.json)
+include binary and prompt hashes, decode lengths, and acceptance counts.
+The harness kept the daily spec-4 and 750-MiB reserve rather than its
+strict spec-8/700-MiB profile. Prompt reuse was disabled.
+A threaded short-chunk copy issuer was also built and measured; it
+gave no gain and was removed. CUDA sm_70 built and ran. The full HIP
+engine also built for gfx1100 with ROCm 7.2.4. HIP execution was not
+tested: this machine has no AMD GPU or loaded AMD kernel driver.
+The earlier report that the HIP compiler was unavailable was incorrect.
+SYCL's separate source was not changed.
+
+`prefill_plan_test`, `draft_kv_plan_test`, `pf_wmma_parity`,
+`pf_wmma2_parity`, and `pf_wmma2_n64_parity` passed. The N64 case
+completed in 166.59 seconds when run separately after the aggregate
+CTest command had reached its 600-second deadline.
+
+To repeat the allocation experiment, export the service's environment
+into a private harness config, then run `bench/run_v100_prefill.py`
+with `--targets 2048,8192,32768 --repeats 2 --max-new 256
+--no-settings-strict --env STRATA_SPLIT_MTP_BATCH=1` and the same
+`--exe` in both arms. Set `--env STRATA_PF_WMMA_LEAN=0` or `=1`
+and use a separate `--out` and `--arm-label` for each restart.
+
+## Tiled prompt selection
+
+The daily two-V100 profile selects `STRATA_SELECT_SIMT=1`.
+On pre-sm_80 CUDA cards this uses a tiled FP32 scorer for prompt
+attention selection instead of the older warp scorer. The engine
+default stays unchanged; `STRATA_SELECT_SIMT=0` keeps the warp scorer.
+No model weights, KV format, cache capacity, or chunk size change.
+
+Measured on 2026-10-25 on the same two-V100 system described above:
+IQ3_S, 175 W, INT8 KV, 524288-token capacity, split 16, spec 4,
+pipeline windows 2, and 8192-token chunks. Batched MTP was enabled
+in every arm; lean buffers were disabled. Each restart read two
+uncached prompts per size and generated up to 256 tokens.
+The three arms used the same binary and matching prompt hashes:
+
+| Prompt tokens | Scorer off | Tiled scorer | Off again | Throughput gain vs first off |
+| ---: | ---: | ---: | ---: | ---: |
+| 65536 | 27.609 s | 26.212 s | 27.767 s | 5.3% |
+| 131072 | 58.216 s | 51.909 s | 58.235 s | 12.2% |
+
+The longer prompt saved about 6.3 seconds. This is an additional
+gain over batched MTP, not a comparison against a slower MTP baseline.
+A separate short-prompt run was effectively neutral at 8K and about
+2.7% faster at 32K. Do not expect the long-context gain at every size.
+
+The scorer changes FP32 summation order. In the synthetic comparison
+against FP64, the maximum score error was 4.36e-5 at 32K and 5.02e-5
+at 128K. All 256 query selections matched at 32K; 255 of 256 matched
+at 128K (0.0002% of selected cells differed). These checks do not
+establish model-quality equivalence. Decode continuations and draft
+acceptance varied; no fixed-work decode speedup is claimed.
+The alternate tiled scorer (`STRATA_SELECT_SIMT=2`) had the same
+score hash at 32K but did not improve its microbenchmark time.
+
+The [measurement rows](../benchmarks/v100-qsa-simt-2026-10-25.json)
+record the binary and prompt hashes, decode counts, numerical checks,
+and rejected alternatives. A 16384-token chunk was slower at 32K
+(14.87 s versus about 14.06 s with lean buffers and 8192-token chunks).
+`STRATA_GDN_CHUNK=1` also lost (17.27 s versus about 14.36 s at 32K).
+Neither is enabled.
+
+The long-run driver imported `bench/run_v100_prefill.py` and extended
+`ALLOWED_TARGETS` with `(65536, 131072)`. Prompt generation, the cold
+request protocol, and cooldown settings were unchanged. The normal
+harness CLI still permits only its original sizes. For reproduction,
+run it through this Python entry point, then append the normal
+`--config`, `--exe`, `--arm-label`, and `--out` arguments:
+
+```sh
+python -c 'from bench import run_v100_prefill as h; h.ALLOWED_TARGETS += (65536, 131072); raise SystemExit(h.main())' \
+  --targets 65536,131072 --repeats 2 --max-new 256 --no-settings-strict \
+  --env STRATA_SPLIT_MTP_BATCH=1 --env STRATA_PF_WMMA_LEAN=0 \
+  --env STRATA_SELECT_SIMT=1
+```
+
+Use `STRATA_SELECT_SIMT=0` for the matched control and separate output
+directories for every restart. Preserve the service environment in the
+private harness config.
+
+## Small-prompt prefill
+
+The measured two-V100 profile keeps automatic CPU-assisted prefill
+below 6144 read rows. It sets `STRATA_PREFILL_STREAM_MIN=6144` and
+`STRATA_PREFILL_CPU_SHARE_MAX=6144`; the previous profile used 3072.
+This keeps the hybrid path where it helps without extending it through
+8K, where it lost to the streamed path.
+
+The engine's new opt-in `STRATA_PREFILL_LOAN_EXACT=1` sizes a fresh
+single-chunk loan for its actual read length. Previously, rounding to
+256 rows could cross the staged/streamed cutoff and price a larger ring
+than the read used. The extra loan evicted useful experts. Exact loans
+keep those slots available. Planned continuations and fixed
+`--prefill-head-alias` layouts retain their original capacity.
+Unset or `0` preserves the old layout.
+
+Install the matching engine before using the new service profile.
+Without exact loans, the higher cutoff can still over-borrow near its
+boundary. The engine can hold back a token for the first output, so the
+read segment may be shorter than the total prompt length.
+
+Measured on 2026-10-25: two V100-PCIE-16GB at 175 W, PCIe Gen3 x4/x16,
+Ryzen 5 3600, IQ3_S, INT8 KV, 524288-token capacity, split 16, spec 4,
+pipeline windows 2. Batched MTP and tiled selection were enabled in
+every arm; lean buffers were off. All arms used the same binary and
+matching prompt hashes. Three cold prompts per size were run in the
+order old profile, new profile, old profile again (90 requests).
+
+The baseline below pools the six control samples per size. The new
+column is the median of its three samples. These are prefill times,
+not client time to first output or decode throughput.
+
+| Prompt tokens | Previous profile | New profile | Observed throughput change |
+| ---: | ---: | ---: | ---: |
+| 1024 | 1.182 s | 1.198 s | -1.3% |
+| 2048 | 1.701 s | 1.702 s | -0.1% |
+| 3072 | 2.639 s | 2.265 s | +16.5% |
+| 4096 | 3.558 s | 2.876 s | +23.7% |
+| 5120 | 3.908 s | 3.607 s | +8.3% |
+| 6144 | 4.295 s | 4.231 s | +1.5% |
+| 7168 | 4.750 s | 4.753 s | -0.1% |
+| 8192 | 5.163 s | 5.156 s | +0.1% |
+| 9216 | 6.208 s | 6.243 s | -0.6% |
+| 10240 | 6.643 s | 6.634 s | +0.1% |
+
+The clear gains are at 3K–5K. Treat the small differences elsewhere as
+roughly unchanged, not additional wins. The 4K prompt saves about
+0.68 seconds relative to the already-tuned previous profile.
+
+In a separate same-binary comparison at the new cutoff, a 6143-token
+prompt took 4.773 s with rounded loans and 4.212 s with exact loans
+(three samples each, +13.3% throughput). The trace confirmed a
+6142-row segment was laid out for 6142 rather than 6144 rows.
+Instrumented smoke requests at 64, 255, 256, 257, and 6143 tokens
+completed. The final CUDA sm_70 and HIP gfx1100 engines built and
+linked; HIP execution was not tested without an AMD device.
+
+The [measurement rows](../benchmarks/v100-small-prefill-2026-10-25.json)
+include binary/prompt hashes, overrides, boundary tests, and rejected
+arms. Larger hybrid cutoffs did not improve the 6K–8K range. Fixed CPU
+shares of 0.30 and 0.75 were slower at 1K; automatic sharing stays on.
+An eight-row CPU down kernel passed bitwise parity and improved its
+microbenchmark but gave no full-engine gain, so it was removed.
+The idle-stage helper arm was slower at 1K and failed at 2K; it is off.
+
+The scheduling and loan changes affect expert placement and CPU/GPU
+rounding. Outputs and draft acceptance can differ. No full-output
+bitwise, model-quality-equivalence, or fixed-work decode claim is made.
+The engine-wide defaults stay unchanged; the measured crossover is
+selected only by this service profile.
+
+## Decode mixer overlap
+
+Set `STRATA_SIDE_MIXER=2` to test input-only mixer work on graph branches.
+This setting remains opt-in on Volta. The default stays unchanged.
+The indexer branch takes its tail snapshot before it appends speculative rows.
+The main stream must not overwrite that snapshot.
+The commit graph then restores the accepted prefix without rejected keys.
+
+Set `STRATA_SIDE_MIXER=0` to use the inline path.
+Use the same model, KV settings, cache state, and workload in both arms.
+Normal MTP throughput can differ from a fixed-work decode measurement.
+The setting does not change stored weights, model quantization, KV format,
+or logical context capacity.
+The [IQ3_S study](../benchmarks/v100-iq3_s-prefill-decode-2026-10-23.md)
+records the boundary regression, performance measurements, and limitations.
+
+## Verify window expert cap
+
+`STRATA_VERIFY_ECAP=N` (opt-in, off by default) caps the expert set of a speculative verify window.
+The window keeps all K picks of token 0. The speculative tail keeps the best `N-K` picks by routing weight.
+A dropped pick joins a kept expert with weight 0. The engine reads no expert for that pick.
+Every combine path multiplies by the routing weight, so a dropped pick adds nothing.
+
+The option changes the output. A dropped low-weight expert of a draft row can flip that row.
+The engine rejects most draft rows, so the read saving is larger than the loss.
+Do not enable it where the answer must be byte-identical.
+
+One expert holds at most `N/K` rows, where `N` is the window's token count.
+The uncapped window gives it the same limit, because a token's top-K names different experts.
+The CPU expert pool holds `MAXT` rows for each expert, and the engine refuses a wider window at startup.
+The kernel keeps that limit. Two kept entries can name the same expert, so the keep list holds different
+experts only and the fold skips an expert that is full.
+
+The option applies to decode windows only. A prompt read through wider windows commits every row,
+so a cap there would drop real experts with no draft to save.
+`N <= K` and a one-token window are no-ops. The default path is unchanged.
+
+The cap only acts when the window's tail is longer than `N-K`: the keep list is token 0's K picks plus the best
+`N-K` tail entries, so a window with `N-K` tail entries or fewer loses nothing. The window's width is not fixed;
+`--spec-min-p` trims it per token. The daily service, which samples at temperature 1.0, offers `avg T` 1.82, 1.84
+and 2.01 over three 512-token requests, so with K=10 the tail holds 8-10 entries and `N=20` is a no-op there.
+Choose `N` from the workload's measured `avg T`. At that width on the live service, `N=16` gave +11.5 % and
++11.5 % in two drift-paired comparisons of four 32K requests each (the two control arms drifted 8 % apart, and the
+pooled medians move +2.8 %, so the error bar is wide).
+
+Measured on 2026-10-29 on the two-V100 rig below: IQ3_S, INT8 KV, 524288-token capacity, split 16,
+spec 4, pipeline windows 2, the daily service environment, one fresh server per arm, the same binary.
+
+End to end, three independent 32K prompts per arm and 512 greedy tokens each
+(`bench/run_v100_prefill.py`, `temperature=0`):
+
+| Arm | decode, three prompts (tok/s) | median | paired change |
+| --- | ---: | ---: | ---: |
+| off | 90.1 / 115.1 / 91.8 | 91.8 | - |
+| `=20` | 110.5 / 118.1 / 121.5 | 118.1 | +20.4 / +3.0 / +29.7 % |
+| `=16` | 105.7 / 127.9 / 111.9 | 111.9 | +15.6 / +12.8 / +20.1 % |
+
+The mean paired change is +17.7 % at `=20` and +16.2 % at `=16`.
+The same three arms read their 32K prompts in 14051, 14071 and 14048 ms (medians, -0.1 % to +0.1 %),
+so the prompt path does not move.
+
+The engine's own per-window report over a 32K read and a 256-token output shows where the gain comes from:
+
+| Arm | tokens/window | ms/window | decode |
+| --- | ---: | ---: | ---: |
+| off | 2.49 | 35.50 | 70.1 tok/s |
+| `=20` | 2.81 | 36.06 | 77.9 tok/s |
+| `=16` | 3.24 | 36.88 | 87.9 tok/s |
+
+The window's own time does not fall. The committed tokens per window rise, because the cap relaxes the
+verification of the draft rows. The window's missed-expert PCIe wait does fall with it: 3.92 to 2.47
+and 2.19 ms/window on the second stage's GDN layers.
+
+The end-to-end rows of `bench/run_v100_bench.py` are too noisy at 256 output tokens to separate a
+17 % effect: one arm's own repeats span 59 to 94 tok/s at 32K.
+The [measurement rows](../benchmarks/v100-verify-ecap-2026-10-29.json) hold both sets.
+
+The prompt path does not move with the driver knobs either: a 32K read measured 14281 ms off against
+14259 and 14263 ms with `CUDA_SCALE_LAUNCH_QUEUES=4x` and `CUDA_DEVICE_MAX_CONNECTIONS=32`, which is
+the run-to-run spread.
+
 ## More opt-in switches (CUDA 12 experimental build)
 
-None of these is on by default. Each was measured by its contributor on a V100, not by the maintainers.
+Unless stated below, these switches are off by default. The sm_70 table sets `STRATA_PF_WMMA2=1`; each switch was
+measured by its contributor on a V100, not by the maintainers.
+
+`STRATA_PF_WMMA2` is on by default on sm_70 (`STRATA_PF_WMMA2=0` keeps the first tile only, and
+`STRATA_SM70_PERF=0` turns the whole sm_70 table off).
+It still requires the experimental CUDA build and the WMMA prompt path; set `STRATA_PF_WMMA=1` as well.
+The second tile takes IQ3_XXS, IQ3_S and IQ2_S gate/up and IQ4_NL down.
+It reads contiguous weights or the grouped resident/streamed weight table.
+It also supports gathered activation rows.
+Groups whose largest expert has at least 128 rows use a 128-token by 64-output tile.
+Smaller groups use a 64-token by 128-output tile.
+The wider token tile reuses each decoded weight across more input rows.
+Set `STRATA_PF_WMMA2_N64=0` to keep the 64-token tile, or `=1` to force the 128-token tile.
+Other formats, directions, devices or unsupported alignments keep the first tile.
+The option does not change stored model quantization, KV format, or KV capacity.
+Like the first WMMA tile, it uses FP16 operands and FP32 accumulation.
+Do not require bitwise agreement with the CPU or integer MMQ path.
+See the [IQ3_S prefill and decode study](../benchmarks/v100-iq3_s-prefill-decode-2026-10-23.md)
+for measured gains, fixed settings, and numerical checks.
 
 | Switch | What it does | Contributor's number |
 | --- | --- | --- |
 | `STRATA_FUSE_DECODE=1` | the decode GEMV / MoE operator fusions of #1097 (gate/up + SwiGLU in one kernel, SwiGLU + quantizer in one kernel, all activation images of a vector in one pass, two BF16 projections in one kernel); bitwise the unfused kernels | 4-16 us per token saved, not visible end to end |
 | `STRATA_PF_WMMA=1` | the FP16 tensor-core prompt experts (above); also takes IQ4_NL down projections (K=640, #1771) | +10% prompt speed (#1401) |
-| `STRATA_PF_WMMA2=1` | a second prompt-expert kernel for IQ2_S gate/up and IQ4_NL down (#2356) | +2.5-4.3% prompt speed |
+| `STRATA_PF_WMMA2` | A second prompt-expert tile for IQ3_XXS, IQ3_S and IQ2_S gate/up and IQ4_NL down. Supports grouped resident and streamed weights. On by default on sm_70; `=0` keeps the first tile only. | Measure on your workload. The original contributor reported +2.5-4.3%. |
 | `STRATA_ARGMAX_ROWS_SM70=1` | the multi-block greedy pick on sm_7x (#2357), bitwise the one-block pick | +0.7-0.8% decode |
 | `STRATA_GR_NORM_FAST=1` | the register-split hyper-connection norm on CUDA (#2358) | +0.5-0.6% decode |
 | `STRATA_Q8_GATHER_WIDE=0` | turns off the 8-wide int8 KV gather (#1095) that the experimental build uses below compute capability 7.5 | +11% on the gather kernel |
 | `STRATA_GDN_REC_WARP=2` | Select the chain-split DeltaNet recurrence explicitly. `1` selects the sync-free control. The fork's normal dispatch already uses `STRATA_GDN_REC_FAST` on Volta. For the original pipelined control, set both `STRATA_GDN_REC_WARP=0` and `STRATA_GDN_REC_FAST=0`. `STRATA_GDN_CHUNK=1` selects the chunked path. | Contributor: +6-9% on the recurrence; not a new gain over this fork |
+| `STRATA_VERIFY_ECAP=N` | Caps the verify window's expert set: token 0 keeps all K picks, the tail keeps the top `N-K` by weight, and a dropped pick joins a kept expert at weight 0. Opt-in, decode windows only. It changes the output. | 32K decode, three paired prompts of 512 greedy tokens: +17.7 % at `N=20` and +16.2 % at `N=16`. 2.49 -> 2.81 and 3.24 tokens/window at a flat ms/window. Prompt unchanged. |

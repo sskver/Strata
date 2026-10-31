@@ -17,6 +17,7 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/adapt_budget.hpp"
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
@@ -62,6 +63,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -232,8 +234,11 @@ bool admit_merge_first_env() {
 }
 // STRATA_CKPT_POOL=1 (read once; off by default): the serve loop keeps the running-state vectors of the conversation
 // checkpoints it drops (evicted, pruned, a batch slot's old one) and saves the next checkpoint into them, so a save
-// resizes nothing (no zero-fill of ~118 MB of fresh vectors) and a slot's copy reuses their pages.  Every byte is
-// overwritten by the copy, so the checkpoints are the same
+// resizes nothing (no zero-fill of ~118 MB of fresh vectors) and the next save's copies land in pages that are already
+// faulted in.  On the two-V100 split a boundary save measured 72-94 ms while its device sync measured 0.1 ms, so the
+// payload copy is the cost; the pool recovers only a few percent of the small increments because an L2/L3 archive
+// capture usually still shares the retired checkpoint's payloads (writable_all then detaches a fresh block).  Every
+// byte is overwritten by the copy, so the checkpoints are the same
 bool ckpt_pool_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_CKPT_POOL");
@@ -648,7 +653,7 @@ struct Options {
     int vram_reserve_later_mib = -1;
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  A chunk of
+    /// `--prefill auto`: the largest chunk up to the selected ceiling whose buffers the expert cache can lend. A chunk of
     /// stream_all_min tokens or more (1024 by default) streams every expert the GPU does not hold once, routed or not
     /// (a smaller one only the experts it routes to), so a bigger chunk streams fewer bytes per token (the "ubatch"
     /// effect).
@@ -658,9 +663,10 @@ struct Options {
     int64_t prefill_auto_max = 8192;
     /// #1630: a bare `--prefill auto` stops here on a Windows HIP build (0: no cap). A chunk the user names is not capped.
     int64_t prefill_auto_cap = 0;
-    /// a bare `--prefill auto` (no ":N", no STRATA_PREFILL_AUTO_MAX): the gfx12 Linux rule below may raise its ceiling
+    /// A bare `--prefill auto` permits the architecture-specific ceiling rules below.
     bool prefill_auto_bare = false;
     bool prefill_gfx12_16k = false;   ///< the gfx12 default raised the auto chunk ceiling to 16384 (a layer split takes 8192 back, 0.1.44)
+    bool prefill_sm70_16k = false;    ///< the sm_70 rule raised a bare auto's ceiling to 16384 (one GPU, native pack, RAM enough)
     /// --prefill-pipe (opt-in): a layer split's prompt chunks sized for its pipeline (Prefill::pipeline_chunk): 0 off,
     /// 1 today's chunk count evened out, a number > 1 the rig's b/a in tokens (setup's --calibrate measures it).
     /// < 0: not given - STRATA_PREFILL_PIPE, else off.
@@ -712,7 +718,9 @@ struct Options {
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
-    /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
+    /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.  Without
+    /// --adapt-swaps, an overlapped round's count follows the recent verify window instead (96..384,
+    /// include/strata/core/adapt_budget.hpp).
     int adapt_every = 4;
     float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     /// an expert is swapped into the VRAM tier only when its decayed routing count beats the one it replaces by more than
@@ -744,6 +752,9 @@ struct Options {
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
+    /// --adapt-swaps on the command line: the count is the operator's and stays fixed (the implicit count of an
+    /// overlapped round never overrides it, 0 included)
+    bool adapt_swaps_given = false;
     /// --serve: bound ordinary recurrent checkpoints in the active window and each parked archive.
     /// Each state needs about 118 MB of host RAM. Archives keep sparse prefix anchors, not one state per turn.
     /// Explicit pins remain protected. Matching requests replay only the suffix after a retained anchor.
@@ -860,6 +871,10 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv tq3|tq4|tq6|tq8 TurboQuant K/V: 256-value rotated blocks, Lloyd-Max codebook + FP16\n"
+                 "                       norm per head; 3/4/6/8-bit; mode 0 only (no --kv-resident). With --mtp\n"
+                 "                       the draft layer's ring is INT8 (a TurboQuant one has no host copy to\n"
+                 "                       snapshot or refill), so that layer does not carry the tq cost\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -1784,11 +1799,19 @@ struct DecodeCheckpoint {
     std::vector<strata::core::QsaState> qsa;
     std::vector<Copy> copies;
 
-    ~DecodeCheckpoint() {
+    ~DecodeCheckpoint() { release(); }
+    /// Frees the arena and its stream.  The serial loop keeps them across windows and requests (it captures every
+    /// window); the pipelined decode releases them once its one capture has reached the host, so the extra arena is
+    /// not held through the whole reply.
+    void release() {
         if (device < 0) return;
         const strata::core::OnDevice on(device);
         if (stream) cudaStreamDestroy(stream);
         if (arena) cudaFree(arena);
+        stream = nullptr;
+        arena = nullptr;
+        copies.clear();
+        device = -1;
     }
 
     bool init(const strata::core::SessionState& ss, const strata::core::ModelGeometry& g,
@@ -1981,6 +2004,9 @@ public:
 private:
     static void clear_marks(ConvCheckpoint& c) {
         c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false;
+        // A pooled checkpoint's vectors are reused, so every run-time mark must go with them: a stale
+        // PromptPlan would attach a later periodic checkpoint to a segment it was not taken in.
+        c.plan = ConvCheckpoint::PromptPlan{};
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;
@@ -2165,6 +2191,23 @@ static bool pcie_auto_split_ok() {
            strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
 #else
     return true;
+#endif
+}
+
+/// The primary card is Volta (compute capability 7.0).  The same rule nv_defaults.cpp applies by architecture, for the
+/// settings that live in code rather than in that table (a bare `--prefill auto`'s ceiling).  False on every other
+/// build, and on a card whose compute capability the user emulates to something else.
+static bool nv_arch_sm70() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    int dev = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return strata::cc_major_of(p.major) == 7 && strata::cc_minor_of(p.minor) == 0;
 #endif
 }
 
@@ -2862,7 +2905,7 @@ int main(int argc, char** argv) {
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { std::fprintf(stderr, "--eos-ids: %s\n", e.c_str()); return 2; }
             o.stop_eos = true;
         }
-        else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
+        else if (a == "--adapt-swaps") { o.adapt_swaps = std::atoi(next("--adapt-swaps")); o.adapt_swaps_given = true; }
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
@@ -3280,12 +3323,22 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    int tq_bits = 0;
+    if (o.kv == "tq3") tq_bits = 3;
+    else if (o.kv == "tq4") tq_bits = 4;
+    else if (o.kv == "tq6") tq_bits = 6;
+    else if (o.kv == "tq8") tq_bits = 8;
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && tq_bits == 0) {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, tq3, tq4, tq6 or tq8\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_tq(tq_bits);
+    if (tq_bits > 0 && o.kv_resident > 0) {
+        std::fprintf(stderr, "strata generate: --kv-resident is not supported with --kv tq3|tq4|tq6|tq8\n");
+        return 2;
+    }
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -3681,6 +3734,24 @@ int main(int argc, char** argv) {
         } else {
             o.pcie_frac = base;
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
+        }
+    }
+    // The adaptive overlap's implicit copy count (STRATA_ADAPT_OVERLAP without --adapt-swaps) sizes its round from
+    // the measured host->device rate.  The probe above runs only when the automatic PCIe share is on, and an explicit
+    // --pcie-frac turns that off, so take the same measurement here when the overlap will need it: before the VRAM
+    // plan, and with the probe's own buffers released, exactly as above.  No reading: the count keeps its default.
+    if (o.serve && adapt_overlap() && !o.adapt_swaps_given && !multi_gpu && o.layer_split.empty() &&
+        !(o.pcie_probe_gbps > 0.0)) {
+        if (g_last_h2d_gbps > 0.0) {
+            o.pcie_probe_gbps = g_last_h2d_gbps;
+        } else {
+            std::string bursts;
+            o.pcie_probe_gbps = probe_pcie_h2d_gbps(&bursts);
+            if (o.pcie_probe_gbps > 0.0)
+                std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s); the adaptive "
+                                     "overlap's copy budget\n", o.pcie_probe_gbps, bursts.c_str());
+            else
+                (void) cudaGetLastError();
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -6081,7 +6152,46 @@ int main(int argc, char** argv) {
                  : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
     }();
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the
-    // context, but a bare `auto` always reaches 8192.  32768 and 16384 stay opt-in (#282).
+    // context.  A bare `auto` reaches 8192; 32768 and 16384 stay opt-in (#282), except on one Volta card whose
+    // experts are a native pack held whole in RAM (the raise below).
+    //
+    // One Volta card and a native pack with its arena loaded whole in RAM: a bare
+    // `--prefill auto` may take 16384-token chunks.  The startup plan below prices those buffers against VRAM with
+    // the same loan cap and 128-slot floor, so this test covers the RAM side only: a 16384-token loan holds about
+    // twice the slots of 8192 and every lent slot's expert is read from RAM while the prompt runs.  The margin
+    // (6 GiB) and the reading are #2090's; without a reading the ceiling stays 8192.  A layer split keeps 8192 (two
+    // cards read a 32K prompt slower in 16384-token chunks), an explicit --prefill N, auto:N or
+    // STRATA_PREFILL_AUTO_MAX is never touched, and STRATA_SM70_CHUNK=0 keeps 8192 (STRATA_SM70_CHUNK=1 takes
+    // 16384 even when the free RAM would keep 8192).
+    const char* sm70_arena_map = std::getenv("STRATA_ARENA_MMAP");
+    const bool sm70_ram_arena = srcp == &arena_src && o.shared_expert_arena.empty() &&
+                               !(sm70_arena_map != nullptr && sm70_arena_map[0] == '1');
+    // Mapped/shared arenas and resident complements can read lent experts from files. Keep their old ceiling.
+    if (o.prefill_auto_bare && native_pack && !multi_gpu && o.layer_split.empty() && nv_arch_sm70() &&
+        o.prefill_auto_cap == 0 && sm70_ram_arena) {
+        const char* sm70_chunk = std::getenv("STRATA_SM70_CHUNK");
+        const bool force16 = sm70_chunk != nullptr && sm70_chunk[0] == '1';
+        const bool keep8k = sm70_chunk != nullptr && sm70_chunk[0] == '0';
+        if (!keep8k) {
+            const uint64_t need16 = strata::prefill::Prefill::bytes_needed(g, ss, 16384, -1, srcp != nullptr);
+            const uint64_t need8 = strata::prefill::Prefill::bytes_needed(g, ss, 8192, -1, srcp != nullptr);
+            const uint64_t extra_mib = (need16 > need8 ? need16 - need8 : 0) >> 20;
+            const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
+            const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
+            if (force16 || (avail_mib > 0 && avail_mib >= extra_mib + 6144)) {
+                o.prefill_auto_max = 16384;
+                o.prefill_chunk = 16384;
+                o.prefill_sm70_16k = true;
+                std::fprintf(stderr, "strata generate: sm_70: --prefill auto may take chunks up to 16384 on this "
+                                     "one-GPU native pack (STRATA_SM70_CHUNK=0 keeps 8192)\n");
+            } else if (avail_mib > 0) {
+                std::fprintf(stderr, "strata generate: sm_70: prompt chunks stay at 8192: 16384 would lend %llu MiB "
+                                     "more cache slots to the prompt, and %llu MiB of RAM is available for that plus "
+                                     "6 GiB (#2090; STRATA_SM70_CHUNK=1 takes 16384 anyway)\n",
+                             (unsigned long long) extra_mib, (unsigned long long) avail_mib);
+            }
+        }
+    }
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
 
     // ---- #765: ONE startup VRAM plan, decided before the elastic expert residency is committed.  The prompt
@@ -7753,15 +7863,17 @@ int main(int argc, char** argv) {
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, 8192);
         }
     }
-    // #2090 (bdwilton): the gfx12 16384 ceiling lends the prompt path about twice the slots of 8192 (R9700, Swift 1.5
+    // #2090 (bdwilton): a 16384 ceiling lends the prompt path about twice the slots of 8192 (R9700, Swift 1.5
     // IQ3_XXS: 3,907 slots / 6.38 GiB against 2,068 / 3.37 GiB), and every lent slot's expert is read from the RAM side
     // during the read.  On a 30 GB PC with --resident-experts that was 3.4 GB available, 20 GB in swap, 1.5M major faults
     // and a killed engine on 38-47K prompts; 8192 ran them at 95 tok/s.  The ceiling is the engine's default, not the
     // user's pick, so when the RAM available now does not cover the extra loan plus 6 GiB (that PC thrashed with 3.4 GB left and
-    // ran with ~6.4) the default stays at 8192.
-    // STRATA_GFX12_CHUNK=1 keeps 16384 anyway.
-    if (o.prefill_gfx12_16k && auto_ceiling > 8192) {
-        static const char* force16 = std::getenv("STRATA_GFX12_CHUNK");
+    // ran with ~6.4) the default stays at 8192.  The same test covers the sm_70 one-GPU rule (which took its reading
+    // before the plan too; here the cache is known, so the resident RAM copy's experts are priced as well).
+    // STRATA_GFX12_CHUNK=1 / STRATA_SM70_CHUNK=1 keeps 16384 anyway.
+    if ((o.prefill_gfx12_16k || o.prefill_sm70_16k) && auto_ceiling > 8192) {
+        const char* force16 = std::getenv(o.prefill_gfx12_16k ? "STRATA_GFX12_CHUNK" : "STRATA_SM70_CHUNK");
+        const char* arch = o.prefill_gfx12_16k ? "gfx12" : "sm_70";
         const int64_t extra_slots = std::max<int64_t>(0, lend_slots(16384) - lend_slots(8192));
         const uint64_t extra_mib = ((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20;
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
@@ -7779,11 +7891,11 @@ int main(int argc, char** argv) {
             auto_ceiling = std::min<int64_t>(auto_ceiling, 8192);
             o.prefill_auto_max = std::min<int64_t>(o.prefill_auto_max, 8192);
             o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, 8192);
-            std::fprintf(stderr, "strata generate: gfx12: prompt chunks stay at 8192: 16384 would lend %lld more cache slots "
+            std::fprintf(stderr, "strata generate: %s: prompt chunks stay at 8192: 16384 would lend %lld more cache slots "
                                  "(%llu MiB more held in RAM during a prompt), and %llu MiB of RAM is available for %llu MiB "
-                                 "of resident experts plus that (#2090; STRATA_GFX12_CHUNK=1 takes 16384 anyway)\n",
-                         (long long) extra_slots, (unsigned long long) extra_mib, (unsigned long long) avail_mib,
-                         (unsigned long long) pin_mib);
+                                 "of resident experts plus that (#2090; %s=1 takes 16384 anyway)\n",
+                         arch, (long long) extra_slots, (unsigned long long) extra_mib, (unsigned long long) avail_mib,
+                         (unsigned long long) pin_mib, o.prefill_gfx12_16k ? "STRATA_GFX12_CHUNK" : "STRATA_SM70_CHUNK");
         }
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
@@ -8603,6 +8715,27 @@ int main(int argc, char** argv) {
             /// normal `refill` must only wait, never copy the same slots a second time.  Cleared by `refill_wait`
             /// (the loan is back) and by `lend` (a new loan).  The aggregate initializers below leave it false.
             bool refill_issued = false;
+            /// STRATA_PREFILL_PROMOTE: the prompt's routing counts for THIS part's own layers, `(le - lb) x n_expert`.
+            /// Written only by this part's `on_routes` callback (a split's stages own disjoint layer ranges), read
+            /// by the promotion plan after that part's own read has finished.  Empty: the experiment is off.
+            std::vector<double> prompt_count{};
+            /// The current loan's rotation, aligned with `lent`: the non-resident hot expert to bring into the
+            /// stable head and the cold resident expert to move into the lent slot; -1: an ordinary restore.
+            std::vector<int32_t> promote_hot{}, promote_cold{};
+            /// Per entry: 0 = nothing queued, 1 = the cold->lent D2D is queued, 2 = both copies are queued.  A
+            /// retried issue queues only what is missing: the D2D must never run twice (the H2D overwrites the
+            /// source slot a second D2D would read).
+            std::vector<uint8_t> promote_queued{};
+            bool promote_planned = false;   // the loan's decisions are fixed; a retry reuses them
+            /// STRATA_PREFILL_PROMOTE: the largest slot count any request's loan can need, priced once before READY
+            /// over every positive chunk up to the original `--prefill` (#2090: this is NOT monotonic in the
+            /// chunk), and the cache geometry it was priced against.  A changed geometry is priced again at plan
+            /// time.  `promote_head` is the head chosen for the CURRENT loan, used by the plan and the issue check.
+            int64_t stable_need = -1;
+            int64_t stable_slots = -1;
+            int64_t stable_bytes = -1;
+            const uint64_t* stable_offsets = nullptr;
+            int32_t promote_head = 0;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -10571,16 +10704,22 @@ int main(int argc, char** argv) {
         };
 
         StageThreads ckpt_threads;   // STRATA_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
-        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false,
-                                 const std::vector<int32_t>* tokens = nullptr) -> bool {
-            ckpt_why.clear();
-            if (o.prompt_cache <= 0 || L < 1) return true;
+        // `checks` already holds a state at L: a use, not a save (the LRU clock and the tail flag advance exactly as
+        // they do when checkpoint_at meets it).
+        auto checkpoint_present = [&](int64_t L, bool as_tail) -> bool {
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
                     c.used = ++check_clock;
                     if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;   // a periodic one lands here: a normal item now
                     return true;
                 }
+            return false;
+        };
+        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false,
+                                 const std::vector<int32_t>* tokens = nullptr) -> bool {
+            ckpt_why.clear();
+            if (o.prompt_cache <= 0 || L < 1) return true;
+            if (checkpoint_present(L, as_tail)) return true;
             ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
             if (tokens) c.ids.assign(tokens->begin(), tokens->begin() + L);
             else c.ids.assign(cur.begin(), cur.begin() + L);
@@ -11102,12 +11241,22 @@ int main(int argc, char** argv) {
             aov = aov_why == nullptr;
             if (aov)
                 std::fprintf(stderr, "strata serve: adaptive overlap (STRATA_ADAPT_OVERLAP=0 turns it off): the adaptive tier's copies land while the next window runs "
-                                     "(same tokens, a layer waits for its own copies)\n");
+                                     "(each layer waits for its own copies)\n");
             else if (std::getenv("STRATA_ADAPT_OVERLAP") != nullptr)   // the env var was set: say what stopped it
                 std::fprintf(stderr, "strata serve: STRATA_ADAPT_OVERLAP=1 is off: %s\n", aov_why);
         } else
             std::fprintf(stderr, "strata serve: adaptive overlap: off%s%s\n",
                          aov_why ? ": " : " (STRATA_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
+        // The implicit adaptive copy count keeps the legacy minimum of 96. Larger prefixes must fit half of the
+        // recent verify work time at the measured host->device rate, up to 384 swaps. Only this normal serial
+        // single-GPU path is eligible. A batch, helper cache, --adapt-async, --pipeline-windows, resident RAM source
+        // or explicit --adapt-swaps keeps its fixed count. Exclude the gate wait from the measured work time.
+        strata::core::AdaptCopyBudget abudget;
+        abudget.on = aov && !o.adapt_swaps_given && o.batch <= 0 && drive.d.remote_count == 0 && !src.complement_ready();
+        abudget.link_gbps = o.pcie_probe_gbps;
+        if (abudget.on)
+            std::fprintf(stderr, "strata serve: adaptive overlap: the swaps per round follow the window (96..384; "
+                                 "--adapt-swaps N fixes them)\n");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
             cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
@@ -11277,7 +11426,15 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            // --adapt-swaps N: the operator's fixed count.  Without it, an overlapped round takes as many of the
+            // best swaps as half of the recent verify window affords at the measured link rate (96..384): the copies
+            // land under the next window, so that window is what hides them.  Not on any other mode (abudget.on).
+            const int64_t swap_limit =
+                abudget.on ? abudget.count((int64_t) swaps.size(), [&](int64_t i) {
+                    return (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(swaps[(size_t) i].layer);
+                })
+                           : (int64_t) o.adapt_swaps;
+            if ((int64_t) swaps.size() > swap_limit) swaps.resize((size_t) swap_limit);
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -11926,16 +12083,86 @@ int main(int argc, char** argv) {
         sp.should_stop = [&] { return stop_req.load(); };
         // 149-prefetch STRATA_RAM_ADAPT2: the prompt's routing seeds the RAM policy with a limited weight
         // (STRATA_RAM_ADAPT_PROMPT_W, default 0.25: an expert every prompt token routes to counts like ~5 decode routings),
-        // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched
-        if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
+        // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched.
+        // STRATA_PREFILL_PROMOTE=N (opt-in, default 0): the prompt's routing also selects up to N stable-head
+        // rotations per part per loan (see plan_promotions below).  It is limited to the path where the tables it
+        // reads are coherent: the full-RAM arena without the resident complement, peer or helper tiers.  The elastic
+        // K/V is SUPPORTED: its slot moves leave ExpertCache's table stale, so every candidate is accepted only when
+        // the cache's own entry still matches the active host slot (an untouched entry), and a mismatch is skipped,
+        // never repaired.  An explicit opt-in anywhere else says why and stays exactly today's path.
+        const int64_t promote_chunk_hi = o.prefill_chunk;   // the original cap: relend only lowers and restores it
+        static const int64_t promote_cap = [] {
+            const char* v = std::getenv("STRATA_PREFILL_PROMOTE");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 0;
+        }();
+        bool promote_on = promote_cap > 0;
+        if (promote_on) {
+            const char* promote_help = std::getenv("STRATA_PREFILL_HELP");
+            const char* why =
+                srcp == nullptr ? "there is no expert source"
+                : srcp != &arena_src ? "it needs the full-RAM expert arena (--mmap-experts is not supported)"
+                : src.complement_ready() ? "the resident RAM complement is running"
+                : peer.valid() ? "--peer-device"
+                : drive.d.remote_count > 0 || remote_opt ? "a helper/remote expert cache"
+                : promote_help != nullptr && std::atoi(promote_help) != 0 ? "STRATA_PREFILL_HELP"
+                : o.prefill_head_alias ? "--prefill-head-alias"
+                : o.batch > 0 ? "the batch slots (--batch): a concurrent prefill pump can read a head slot being rotated"
+                : std::none_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return p.first >= 0; })
+                      ? "the prompt path does not lend cache slots"
+                      : nullptr;
+            if (why != nullptr) {
+                std::fprintf(stderr, "strata serve: STRATA_PREFILL_PROMOTE=%lld is off: %s\n", (long long) promote_cap,
+                             why);
+                promote_on = false;
+            } else {
+                // Price the worst loan ONCE per part, over every positive chunk a request can use: the ring layout
+                // is not monotonic in the chunk (#2090), so `p.first` is not a lower bound for a later request.
+                // Every loan leaves the lend rule's 128 slots below it; that floor is the only fallback needed.
+                for (PfPart& p : pf_parts) {
+                    p.prompt_count.assign((size_t) (p.le - p.lb) * (size_t) g.n_expert, 0.0);
+                    if (p.first < 0) continue;   // this part never lends, so it never promotes
+                    // bytes_needed prices device-dependent modes: price on this part's own card
+                    const strata::core::OnDevice on(p.dev);
+                    int64_t worst = 0;
+                    for (int64_t c = 1; c <= promote_chunk_hi; ++c) {
+                        const int64_t k = part_slots(p, c);
+                        if (k > worst) worst = k;
+                    }
+                    p.stable_need = worst > 0 ? worst : -1;
+                    p.stable_slots = p.cache->slots();
+                    p.stable_bytes = p.cache->bytes();
+                    p.stable_offsets = p.cache->slot_offsets();
+                }
+                std::fprintf(stderr, "strata serve: STRATA_PREFILL_PROMOTE=%lld: up to %lld stable-head rotations per "
+                                     "part per loan\n", (long long) promote_cap, (long long) promote_cap);
+            }
+        }
+        auto seed_ram_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
+            if (!(ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || ram_adapt2.seed.empty()) return;
+            if (l < 0 || l >= g.n_layers || n <= 0) return;
+            const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
+            float* sd = ram_adapt2.seed.data() + l * g.n_expert;
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+        };
+        if (promote_on) {
+            if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f)
+                ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            // One callback per part: a stage's layers are disjoint, so each counter vector has exactly one writer
+            // and the plan (on that part's own thread or after its read) never races another part's counts.
+            for (size_t pi = 0; pi < pf_parts.size(); ++pi) {
+                pf_parts[pi].sp->on_routes = [&, pi](int64_t l, const int32_t* ids, int64_t n) {
+                    PfPart& p = pf_parts[pi];
+                    if (l < p.lb || l >= p.le || n <= 0 || p.prompt_count.empty()) return;
+                    double* pc = p.prompt_count.data() + (size_t) (l - p.lb) * (size_t) g.n_expert;
+                    for (int64_t i = 0; i < n; ++i)
+                        if (ids[i] >= 0 && ids[i] < g.n_expert) pc[ids[i]] += 1.0;
+                    if (p.sp == &sp) seed_ram_routes(l, ids, n);
+                };
+            }
+        } else if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-            sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
-                if (l < 0 || l >= g.n_layers || n <= 0) return;
-                const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
-                float* sd = ram_adapt2.seed.data() + l * g.n_expert;
-                for (int64_t i = 0; i < n; ++i)
-                    if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
-            };
+            sp.on_routes = seed_ram_routes;
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
@@ -14545,14 +14772,181 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
+            // STRATA_PREFILL_PROMOTE: fix, once per loan, which lent slots rotate with the stable head.  A promotion
+            // pairs one hot NON-resident expert (the prompt routes it) with one cold resident expert in the STABLE
+            // HEAD and the old loan expert whose slot L it takes: D2D S->L preserves the cold expert, then the
+            // ordinary refill H2D brings the hot expert into S.  S < min(first, first_now) - below the smallest
+            // region any later loan of this part can borrow - so the hot expert is still there when the next
+            // batched request starts; promoting into L would only be overwritten again.  Strictly count-beats-both,
+            // bounded per part, and never a second plan for one loan: a retry of the copies must not re-derive a
+            // different rotation after S has been overwritten.
+            // The head a rotation may use for the CURRENT loan, computed once and stored in `promote_head` for the
+            // issue check.  A cache geometry change (a vram-elastic shrink/grow) re-prices the worst loan on this
+            // part's card; an unpriced worst, or one that no longer leaves the lend rule's 128 slots, falls back to
+            // min(128, slots, first_now).  `p.first` is never used: #2090 makes it non-monotonic in the chunk.
+            auto loan_head_for = [&](PfPart& p) -> int32_t {
+                const int64_t slots = p.cache->slots();
+                if (p.stable_slots != slots || p.stable_bytes != p.cache->bytes() ||
+                    p.stable_offsets != p.cache->slot_offsets()) {
+                    const strata::core::OnDevice on(p.dev);
+                    int64_t worst = 0;
+                    for (int64_t c = 1; c <= promote_chunk_hi; ++c) {
+                        const int64_t k = part_slots(p, c);
+                        if (k > worst) worst = k;
+                    }
+                    p.stable_need = worst > 0 ? worst : -1;
+                    p.stable_slots = slots;
+                    p.stable_bytes = p.cache->bytes();
+                    p.stable_offsets = p.cache->slot_offsets();
+                }
+                int64_t head;
+                if (p.stable_need <= 0 || p.stable_need + 128 > slots)
+                    head = std::min<int64_t>(128, std::min<int64_t>(slots, p.first_now));
+                else
+                    head = std::min<int64_t>(p.first_now, std::max<int64_t>(128, slots - p.stable_need));
+                if (head < 0) head = 0;
+                p.promote_head = (int32_t) head;
+                return p.promote_head;
+            };
+            auto plan_promotions = [&](PfPart& p) {
+                p.promote_hot.assign(p.lent.size(), -1);
+                p.promote_cold.assign(p.lent.size(), -1);
+                p.promote_queued.assign(p.lent.size(), 0);
+                p.promote_planned = true;
+                p.promote_head = 0;
+                if (!promote_on || promote_cap <= 0 || p.prompt_count.empty() || p.first_now <= 0) return;
+                // The worst loan over every chunk a request can use was priced before READY; `first_now` only
+                // tightens it for this request.  S below it is outside every current and later loan of this part.
+                const int32_t head = loan_head_for(p);
+                if (head <= 0) return;
+                // The adaptive tier's copies in flight may still write a slot; a request drains them before its
+                // prompt (adapt_tick(true)), and anything pending here means this loan is not quiet enough.
+                if (!pending.empty()) {
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: prefill promote: skipped, the adaptive tier has %zu copies "
+                                             "in flight\n", pending.size());
+                    return;
+                }
+                const int64_t E = g.n_expert;
+                int64_t chosen = 0;
+                struct Cand { double c; int32_t e; };
+                struct Victim { double c; size_t k; int32_t e; int32_t slot; };
+                std::vector<Cand> hot, cold;   // reused for every layer: a plan must not allocate per group
+                std::vector<Victim> old;
+                std::vector<char> in_loan((size_t) E, 0);
+                hot.reserve((size_t) E);
+                cold.reserve((size_t) E);
+                old.reserve((size_t) E);
+                for (int64_t l = p.lb; l < p.le && chosen < promote_cap; ++l) {
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                    const double* pc = p.prompt_count.data() + (size_t) (l - p.lb) * (size_t) E;
+                    hot.clear();
+                    cold.clear();
+                    old.clear();
+                    std::fill(in_loan.begin(), in_loan.end(), 0);
+                    for (size_t k = 0; k < p.lent.size(); ++k) {
+                        const int32_t i = p.lent[k].first;
+                        if (i / E != l) continue;
+                        const int32_t e = i % E;
+                        in_loan[(size_t) e] = 1;
+                        const int32_t slot = p.lent[k].second;
+                        // the cache's own entry must still name the active lent slot (an untouched expert; a
+                        // mismatched entry is KVG-stale and is never repaired here)
+                        if (p.cache->slot_of(l, e) != slot) continue;
+                        if ((uint64_t) nb > p.cache->slot_room(slot)) continue;
+                        old.push_back({pc[e], k, e, slot});
+                    }
+                    if (old.empty()) continue;
+                    for (int32_t e = 0; e < (int32_t) E; ++e) {
+                        if (in_loan[(size_t) e]) continue;
+                        if (pc[e] <= 0.0) continue;
+                        const size_t i = (size_t) (l * E) + (size_t) e;
+                        if (host_res[i] != strata::core::kNotResident) continue;
+                        if (p.cache->slot_of(l, e) != strata::core::kNotResident) continue;
+                        if (srcp->blob_stable(l, e) == nullptr) continue;
+                        hot.push_back({pc[e], e});
+                    }
+                    for (int32_t e = 0; e < (int32_t) E; ++e) {
+                        const int32_t s = host_res[(size_t) (l * E) + (size_t) e];
+                        if (s < 0 || s >= head) continue;                          // the stable head only
+                        if (p.cache->slot_of(l, e) != s) continue;                  // both tables agree
+                        if ((uint64_t) nb > p.cache->slot_room(s)) continue;        // the layer's blob fits
+                        cold.push_back({pc[e], e});
+                    }
+                    if (hot.empty() || cold.empty()) continue;
+                    std::sort(hot.begin(), hot.end(), [](const Cand& a, const Cand& b) { return a.c > b.c; });
+                    std::sort(cold.begin(), cold.end(), [](const Cand& a, const Cand& b) { return a.c < b.c; });
+                    std::sort(old.begin(), old.end(), [](const Victim& a, const Victim& b) { return a.c < b.c; });
+                    size_t ci = 0, oi = 0;
+                    for (const Cand& h : hot) {
+                        if (chosen >= promote_cap) break;
+                        // ascending victims: once the coolest one is not beaten, no later hot expert beats it
+                        while (ci < cold.size() && cold[ci].c >= h.c) ++ci;
+                        while (oi < old.size() && old[oi].c >= h.c) ++oi;
+                        if (ci >= cold.size() || oi >= old.size()) break;
+                        const int32_t cslot = p.cache->slot_of(l, cold[ci].e);
+                        const int32_t oslot = old[oi].slot;
+                        // both remapped slots must have exactly one owner in the cache table; a KVG-stale or
+                        // duplicated entry here would make promote_remap refuse only after the copies, so skip it
+                        bool unique = cslot >= 0 && oslot >= 0 && cslot != oslot;
+                        for (int32_t e2 = 0; e2 < (int32_t) E && unique; ++e2) {
+                            const int32_t s2 = p.cache->slot_of(l, e2);
+                            if (e2 != cold[ci].e && s2 == cslot) unique = false;
+                            if (e2 != old[oi].e && s2 == oslot) unique = false;
+                        }
+                        if (!unique) { ++ci; continue; }   // an ambiguous table must not be rotated
+                        const size_t k = old[oi].k;
+                        p.promote_hot[k] = h.e;
+                        p.promote_cold[k] = cold[ci].e;
+                        ++chosen; ++ci; ++oi;
+                    }
+                }
+                if (trace)
+                    std::fprintf(stderr, "strata trace: prefill promote: %lld of %lld lent slots on CUDA%d rotate a "
+                                         "head slot\n", (long long) chosen, (long long) p.lent.size(),
+                                 p.dev < 0 ? 0 : p.dev);
+            };
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 // STRATA_PREFILL_REFILL_OVERLAP: the hook may already have queued this loan's copies while the
                 // next stage still computed, so a second issue is a no-op - `refill` then only waits for them.
                 if (p.refill_issued) return true;
                 if (p.lent.empty()) return true;
-                tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
-                for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                // Nothing reads this part's cache between these copies and refill_wait's fence: the prompt path for
+                // the part has finished (or this hook fires only when the loan is about to be returned), the
+                // adaptive tier is drained at the request's start (the plan also declines if `pending` is not
+                // empty), and --batch is declined at startup because its prefill pump can read a head slot.
+                if (promote_on && !p.promote_planned) plan_promotions(p);
+                tr("refill start", (long long) p.lent.size());
+                for (size_t k = 0; k < p.lent.size(); ++k) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    const int32_t i = p.lent[k].first;
+                    const int32_t slot = p.lent[k].second;
+                    const int32_t hot = p.promote_hot.empty() ? -1 : p.promote_hot[k];
+                    if (hot >= 0) {   // stable-head rotation: cold S->L first, then the hot expert into S
+                        const int32_t cold = p.promote_cold[k];
+                        const int64_t l = i / g.n_expert;
+                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                        const int32_t s = host_res[(size_t) (l * g.n_expert + cold)];
+                        if (p.promote_head <= 0 || s < 0 || s >= p.promote_head) {
+                            e = "prefill promotion: the cold head slot moved before its copy was issued";
+                            return false;
+                        }
+                        // The D2D is one-shot: the H2D overwrites S, so replaying the D2D on a retry would copy the
+                        // hot (or a partial) expert over the cold one.  H2D may be replayed - it is idempotent.
+                        if (p.promote_queued[k] < 1) {
+                            if (!p.cache->copy_slot_queued(slot, s, nb, e)) return false;
+                            p.promote_queued[k] = 1;
+                        }
+                        if (p.promote_queued[k] < 2) {
+                            const uint8_t* b = srcp->blob_stable(l, hot);
+                            if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(s, b, e, nb)
+                                                                    : p.cache->fill_slot_queued(s, b, e, nb)))
+                                return false;
+                            if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
+                            p.promote_queued[k] = 2;
+                        }
+                        continue;   // the mapping waits for the fence in refill_wait
+                    }
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
@@ -14579,8 +14973,27 @@ int main(int argc, char** argv) {
                 for (const auto& [i, slot] : p.lent)
                     srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
+                // The rotation's metadata is published ONLY here, after the fence: until now host_res still has the
+                // cold expert in S and the old loan expert not resident.  A copy failure above already returned
+                // false through refill's fatal path, so no read can fall back to a mapping whose bytes are gone.
+                for (size_t k = 0; k < p.lent.size(); ++k) {
+                    if (p.promote_hot.empty() || p.promote_hot[k] < 0) continue;
+                    const int32_t i = p.lent[k].first, slot = p.lent[k].second;
+                    const int32_t cold = p.promote_cold[k], hot = p.promote_hot[k];
+                    const int64_t l = i / g.n_expert;
+                    const int32_t s = host_res[(size_t) (l * g.n_expert + cold)];
+                    if (!p.cache->promote_remap(l, i % g.n_expert, cold, hot, slot, s, e)) return false;
+                    host_res[(size_t) (l * g.n_expert + cold)] = slot;
+                    host_res[(size_t) (l * g.n_expert + hot)] = s;
+                    host_res[(size_t) i] = strata::core::kNotResident;   // already during the loan; the invariant
+                }
                 p.lent.clear();
                 p.lent_chunk = 0;
+                p.promote_hot.clear();
+                p.promote_cold.clear();
+                p.promote_queued.clear();
+                p.promote_planned = false;
+                p.promote_head = 0;
                 p.refill_issued = false;   // the loan is back: the next lend and issue start clean
                 return true;
             };
@@ -14621,6 +15034,13 @@ int main(int argc, char** argv) {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
+            // Opt-in: price a fresh single-chunk loan at its actual token count. Rounding across the
+            // staged/streamed threshold otherwise borrows a larger ring that the read never uses.
+            // Expert placement can change; unset preserves the rounded layout.
+            static const bool loan_exact = [] {
+                const char* v = std::getenv("STRATA_PREFILL_LOAN_EXACT");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -14633,7 +15053,12 @@ int main(int argc, char** argv) {
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want_rounded = want;   // what the grid asked for (the trace of an exact loan)
+                // Continuing plans and fixed head-alias layouts retain their original capacity.
+                // Only a segment that fits entirely inside its chunk can use a smaller exact loan.
+                const bool want_exact = loan_exact && exact <= 0 && !o.prefill_head_alias && tokens > 0 && tokens < want;
+                if (want_exact) want = tokens;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -14681,6 +15106,14 @@ int main(int argc, char** argv) {
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
                     }
+                    // a new (or re-laid-out) loan: no rotation is planned or queued for it yet, and the counts this
+                    // plan will use are the routing of THIS loan's read only (no service-lifetime LFU carryover)
+                    p.promote_hot.clear();
+                    p.promote_cold.clear();
+                    p.promote_queued.clear();
+                    p.promote_planned = false;
+                    p.promote_head = 0;
+                    std::fill(p.prompt_count.begin(), p.prompt_count.end(), 0.0);
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -14704,6 +15137,10 @@ int main(int argc, char** argv) {
                                  (long long) want,
                                  pf_parts.empty() ? -1 : (int) pf_parts[0].first_now, (long long) n_lent,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_ln).count());
+                    if (want_exact)   // STRATA_PREFILL_LOAN_EXACT: the grid's chunk did not size this loan
+                        std::fprintf(stderr, "strata trace: request loan: STRATA_PREFILL_LOAN_EXACT: a segment of %lld "
+                                             "tokens is laid out for its own read (the chunk rounds to %lld)\n",
+                                     (long long) want, (long long) want_rounded);
                     std::fflush(stderr);
                 }
                 return true;
@@ -15516,14 +15953,129 @@ int main(int argc, char** argv) {
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
+            // The input anchor (the running state after the first n-1 prompt tokens): the final prompt token is
+            // evaluated by the first decode window, and a reply rewrite resumes just before it.  Its host copy is
+            // 72-94 ms on a two-V100 split and used to sit before the first token.  The running state only changes
+            // at a commit, so it is captured on the device at this point instead; the host copy runs after the first
+            // window has emitted all of its tokens and flushed them, and the checkpoint enters `checks` at the
+            // response end, where the decode is quiescent.  The arena is this request's own (nothing else writes or
+            // aliases it) and is freed as soon as the host copy is complete.
+            // STRATA_INPUT_ANCHOR_DEFER=0: the old synchronous save before the first token, for an A/B on one binary.
+            static const bool input_anchor_defer = [] {
+                const char* v = std::getenv("STRATA_INPUT_ANCHOR_DEFER");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            int64_t input_anchor_at = -1;        // n - 1: captured on the device, not yet in the host
+            int64_t input_anchor_saved_at = -1;  // n - 1: already in `checks` (the response-end save reuses it)
+            bool input_anchor_dedicated = false; // the pipelined decode's own arenas (the serial loop captures its own)
+            bool input_anchor_ready = false;     // a capture at n - 1 is in the arena `input_anchor_host_copy` reads
+            bool input_anchor_copied = false;    // the host image is complete; the arenas are gone and not read again
+            std::vector<int32_t> input_anchor_ids;
+            std::vector<ConvCheckpoint> input_anchor_parts;
+            std::vector<std::unique_ptr<DecodeCheckpoint>> input_anchor_arenas;
+            auto input_anchor_release = [&] { input_anchor_arenas.clear(); };
+            // Capture every stage's running state at the anchor on the device.  Each device is synchronized first,
+            // as checkpoint_at does: the capture stream is not ordered against the prompt's or the drafter's streams
+            // (both parities included).  A failure leaves the state untouched; the caller saves it synchronously.
+            // Only the pipelined decode uses this (its windows never capture into `decode_checkpoints`, which a
+            // speculative rollback may own); the serial loop's own per-window capture is the anchor there.
+            auto input_anchor_capture = [&]() -> bool {
+                try {
+                    input_anchor_release();
+                    input_anchor_arenas.resize(decode_checkpoints.size());
+                    for (size_t i = 0; i < input_anchor_arenas.size(); ++i) {
+                        const strata::core::OnDevice on(stage_device(i));
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            cudaGetLastError();
+                            input_anchor_release();
+                            return false;
+                        }
+                        auto cp = std::make_unique<DecodeCheckpoint>();
+                        std::string e;
+                        if (!cp->init(stage_session(i), g, e) || !cp->capture(e)) {
+                            input_anchor_release();
+                            return false;
+                        }
+                        input_anchor_arenas[i] = std::move(cp);
+                    }
+                    input_anchor_dedicated = true;
+                    input_anchor_ready = true;
+                    return true;
+                } catch (const std::bad_alloc&) {
+                    // The host side of the capture (the arena list, a view's qsa vector, an error string) is the only
+                    // thing that can throw here; the caller still holds the live state at the anchor and saves that
+                    // synchronously.  The promised memory fallback must not unwind the request.
+                    cudaGetLastError();
+                    input_anchor_release();
+                    return false;
+                }
+            };
+            // The anchor's host image, from the captured arena.  The dedicated arena goes back to the driver as soon
+            // as every stage's bytes are in RAM, so no reply holds the extra device copy.
+            auto input_anchor_host_copy = [&]() -> bool {
+                std::vector<std::unique_ptr<DecodeCheckpoint>>& arenas =
+                    input_anchor_dedicated ? input_anchor_arenas : decode_checkpoints;
+                if (!input_anchor_ready || arenas.size() != decode_checkpoints.size()) return false;
+                const Clock::time_point t0 = Clock::now();
+                try {
+                    input_anchor_parts.assign(arenas.size(), ConvCheckpoint{});
+                    for (size_t i = 0; i < input_anchor_parts.size(); ++i) {
+                        const strata::core::OnDevice on(stage_device(i));
+                        input_anchor_parts[i].ids = input_anchor_ids;
+                        if (!checkpoint_save(input_anchor_parts[i], arenas[i]->view, g)) {
+                            input_anchor_parts.clear();
+                            input_anchor_release();
+                            return false;
+                        }
+                    }
+                } catch (const std::bad_alloc&) {
+                    // A host allocation failure is the old save's failure too: the caller keeps its existing error
+                    // path instead of unwinding through the decode loop.
+                    input_anchor_parts.clear();
+                    input_anchor_release();
+                    return false;
+                }
+                if (ckpt_trace)
+                    std::fprintf(stderr, "strata trace: input anchor at %lld: host copy %.1f ms after the first window "
+                                         "(%zu stage(s))\n", (long long) input_anchor_at,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 input_anchor_parts.size());
+                input_anchor_copied = true;
+                input_anchor_ready = false;
+                input_anchor_release();
+                return true;
+            };
+            // The old synchronous path, for a request that cannot defer (no first token, a merged first window), an
+            // opt-out, or a capture that failed: the state is still at the anchor here.
+            auto input_anchor_save_now = [&](int64_t L) -> bool {
+                input_anchor_at = -1;
+                input_anchor_ready = false;
+                input_anchor_copied = false;
+                input_anchor_parts.clear();
+                input_anchor_release();
+                const bool saved = checkpoint_at(L);
+                if (saved) input_anchor_saved_at = L;   // (the response-end copy reuses it too)
+                return saved;
+            };
             // Keep the predecode input boundary inside the existing active
             // checkpoint limit. The final prompt token is evaluated by the
             // first decode window; a reply rewrite can resume just before it
             // without loading a parked copy of the previous generated tail.
-            if (!cancelled && req_ckpt && o.prompt_cache > 0 && n > 1 && at == n - 1 &&
-                !checkpoint_at(n - 1)) {
-                std::printf("ERR saving the input checkpoint failed%s\n", ckpt_why.c_str());
-                return 1;
+            if (!cancelled && req_ckpt && o.prompt_cache > 0 && n > 1 && at == n - 1) {
+                if (checkpoint_present(n - 1, false)) {
+                    input_anchor_saved_at = n - 1;   // already in the chain: the response-end copy reuses it
+                } else {
+                    const bool can_defer = input_anchor_defer && max_new > 0 && merge_at < 0;
+                    if (!can_defer) {
+                        if (!input_anchor_save_now(n - 1)) {
+                            std::printf("ERR saving the input checkpoint failed%s\n", ckpt_why.c_str());
+                            return 1;
+                        }
+                    } else {
+                        input_anchor_at = n - 1;
+                        input_anchor_ids.assign(cur.begin(), cur.begin() + (n - 1));
+                    }
+                }
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
@@ -15615,6 +16167,24 @@ int main(int argc, char** argv) {
                 if (!pl_prepare(err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
+                }
+                // The pipeline never captures into `decode_checkpoints` (a speculative rollback may own those), so
+                // its input anchor gets its own device image here, before any window launches or commits.  If it
+                // cannot be allocated, save it synchronously now: this is the last point at which the state is
+                // still exactly the anchor.
+                if (input_anchor_at > 0 && !input_anchor_capture()) {
+                    const int64_t L = input_anchor_at;
+                    bool saved = false;
+                    try {
+                        saved = input_anchor_save_now(L);
+                    } catch (const std::bad_alloc&) {
+                        input_anchor_at = -1;
+                        input_anchor_release();
+                    }
+                    if (!saved) {
+                        std::printf("ERR saving the input checkpoint failed%s\n", ckpt_why.c_str());
+                        return 1;
+                    }
                 }
                 struct PW {
                     int T = 0, seq = 0;
@@ -16138,6 +16708,16 @@ int main(int argc, char** argv) {
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
+                    // The first accepted window has emitted and flushed every token it accepted: its pre-window
+                    // running state is still in the anchor arena, so copy it now, off the first token's path.
+                    if (A.seq == 0 && input_anchor_at > 0 && !input_anchor_copied) {
+                        if (nf) {
+                            input_anchor_at = -1;   // #879: the next request drops every checkpoint anyway
+                            input_anchor_release();
+                        } else if (!input_anchor_host_copy()) {
+                            return die("saving the input checkpoint failed");
+                        }
+                    }
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -16493,6 +17073,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     decode_checkpoint_at = (int64_t) consumed.size();
+                    // The serial loop's capture is the input anchor when it is taken at n - 1 (the first window);
+                    // its host copy runs after that window has emitted.
+                    if (input_anchor_at > 0 && !input_anchor_copied && decode_checkpoint_at == input_anchor_at)
+                        input_anchor_ready = true;
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg_on() && p + T + 64 > kvg_cells() &&
@@ -16502,6 +17086,7 @@ int main(int argc, char** argv) {
                 }
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
+                const double budget_gate_start = abudget.on ? ver.ms_gate : 0.0;
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
@@ -16544,6 +17129,13 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
+                // The implicit adaptive copy count reads this window: its verify time without the overlap gate's
+                // wait (the copies'), so a round that made the window wait cannot enlarge the next round.  The first
+                // window can be a merged one (prompt tokens) and is left out.
+                if (abudget.on && !first_window) {
+                    abudget.observe(std::chrono::duration<double, std::milli>(tw1 - tw0).count() -
+                                    (ver.ms_gate - budget_gate_start));
+                }
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
@@ -16586,6 +17178,12 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                // The first window has emitted and flushed every token it accepted: its pre-window running state is
+                // still in the anchor arena (nothing else writes it), so its host copy no longer delays the first token.
+                if (input_anchor_at > 0 && !input_anchor_copied && !input_anchor_host_copy()) {
+                    std::printf("ERR saving the input checkpoint failed\n");
+                    return 1;
+                }
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -16632,23 +17230,81 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
-            if (decode_checkpoint_at > 0) {
-                std::vector<ConvCheckpoint> parts(decode_checkpoints.size());
-                for (size_t i = 0; i < parts.size(); ++i) {
-                    const strata::core::OnDevice on(stage_device(i));
-                    parts[i].ids.assign(consumed.begin(), consumed.begin() + decode_checkpoint_at);
-                    if (!checkpoint_save(parts[i], decode_checkpoints[i]->view, g)) {
-                        std::printf("ERR saving response-end checkpoint failed\n");
-                        return 1;
+            // The input anchor's host image (copied after the first window) enters the chain here, where the decode
+            // is quiescent: nothing is in flight and every checkpoint operation has the device to itself.
+            if (input_anchor_at > 0) {
+                const int64_t L = input_anchor_at;
+                if (nf_hit) {
+                    input_anchor_at = -1;   // #879: the next request drops every cached state first
+                    input_anchor_parts.clear();
+                    input_anchor_release();
+                } else {
+                    if (input_anchor_parts.empty()) {
+                        if (input_anchor_ready && (int64_t) consumed.size() == L) {
+                            // A capture was taken but no window committed anything (a STOP or a context break before
+                            // the first window): the arena still holds exactly n-1, so its host copy is exact.  A
+                            // failure here is the same save failure the old path had: error, never a silent drop.
+                            if (!input_anchor_host_copy()) {
+                                std::printf("ERR saving the input checkpoint failed\n");
+                                return 1;
+                            }
+                        } else if ((int64_t) consumed.size() == L) {
+                            // No capture was taken and nothing committed: the live session is still exactly at the
+                            // anchor, so the old synchronous save applies unchanged.
+                            bool saved = false;
+                            try {
+                                saved = input_anchor_save_now(L);
+                            } catch (const std::bad_alloc&) {
+                                saved = false;
+                            }
+                            if (!saved) {
+                                std::printf("ERR saving the input checkpoint failed%s\n", ckpt_why.c_str());
+                                return 1;
+                            }
+                        } else {
+                            // A commit happened without the host copy: an invariant breach.  The promised checkpoint
+                            // must not be silently omitted.
+                            std::printf("ERR saving the input checkpoint failed: its host copy was not taken after "
+                                        "the first window\n");
+                            return 1;
+                        }
+                    }
+                    if (input_anchor_at > 0) {   // (the synchronous fallback above already inserted it)
+                        input_anchor_at = -1;
+                        if (!checkpoint_at(L, &input_anchor_parts, false, &input_anchor_ids)) {
+                            std::printf("ERR saving the input checkpoint failed%s\n", ckpt_why.c_str());
+                            return 1;
+                        }
+                        input_anchor_saved_at = L;
                     }
                 }
-                if (!checkpoint_at(decode_checkpoint_at, &parts, false, &consumed)) {
-                    std::printf("ERR retaining response-end checkpoint failed%s\n", ckpt_why.c_str());
-                    return 1;
+            }
+            if (decode_checkpoint_at > 0) {
+                if (decode_checkpoint_at == input_anchor_saved_at) {
+                    // The first decode window was also the last: the response-end state IS the input anchor that is
+                    // already in `checks`, so its host image is not copied a second time.
+                    if (!checkpoint_at(decode_checkpoint_at, nullptr, false, &consumed)) {
+                        std::printf("ERR retaining response-end checkpoint failed%s\n", ckpt_why.c_str());
+                        return 1;
+                    }
+                } else {
+                    std::vector<ConvCheckpoint> parts(decode_checkpoints.size());
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        const strata::core::OnDevice on(stage_device(i));
+                        parts[i].ids.assign(consumed.begin(), consumed.begin() + decode_checkpoint_at);
+                        if (!checkpoint_save(parts[i], decode_checkpoints[i]->view, g)) {
+                            std::printf("ERR saving response-end checkpoint failed\n");
+                            return 1;
+                        }
+                    }
+                    if (!checkpoint_at(decode_checkpoint_at, &parts, false, &consumed)) {
+                        std::printf("ERR retaining response-end checkpoint failed%s\n", ckpt_why.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: response-end checkpoint %lld tokens; live tail %lld tokens\n",
+                                 (long long) decode_checkpoint_at,
+                                 (long long) ((int64_t) consumed.size() - decode_checkpoint_at));
                 }
-                std::fprintf(stderr, "strata serve: response-end checkpoint %lld tokens; live tail %lld tokens\n",
-                             (long long) decode_checkpoint_at,
-                             (long long) ((int64_t) consumed.size() - decode_checkpoint_at));
             }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
@@ -16752,7 +17408,12 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_tq) {
+                        // TurboQuant is resident-only with no host copy (layer.cpp), so the VRAM arrays are the
+                        // authoritative ones at every mode.  Per-head bytes, like the other quantized arms.
+                        const int64_t tqb = (int64_t) strata::kernels::kv_tq_bytes_per_head(st.kv_tq_bits, (int) qs.head_dim);
+                        a = {{st.k_tq, tqb}, {st.v_tq, tqb}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

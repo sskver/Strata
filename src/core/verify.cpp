@@ -36,6 +36,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tq.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_pk.hpp"
@@ -1680,13 +1681,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
-                if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
-                    for (int t = tb; t < te; ++t)
-                        if (t == tb || brow_[t] != brow_[t - 1])
-                            copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
-                                             slot_ss(t).qsa_states[qi].idx_tail, TS, cs);
-                } else
-                if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                // the tail the commit restores: with the side mixer it was taken on the branch, BEFORE its
+                // append (/after/ the append here it would hold this window's rejected rows)
+                if (!sidem) idx_snap(cs);
                 // The group's cells in ONE launch per format: every cell's position comes from its own step
                 // record (kStepPos), so the captured graph replays it for any window, and the cells' writes are
                 // pairwise disjoint - bitwise the per-token calls this replaced made in order.  A batch slot's
@@ -1703,7 +1700,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                             kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                               vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                        } else if (st.kv_q4)
+                        } else if (st.kv_tq)
+                            kv_append_tq_step(st.kv_tq_bits, st.k_tq, st.v_tq, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, nullptr);
+                        else if (st.kv_q4)
                             kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                               vcur_ + t * NKV * HD, s, cs, &st.host);
                         else if (st.kv_int8)
@@ -1727,7 +1727,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_batch(st.v_q4, st.v_q4, st.page_table, steps, vcb, vcb, n, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_tq)
+                        kv_append_tq_batch(st.kv_tq_bits, st.k_tq, st.v_tq, st.page_table, steps, kcb, vcb, n, s, cs, nullptr);
+                    else if (st.kv_q4)
                         kv_append_q4_batch(st.k_q4, st.v_q4, st.page_table, steps, kcb, vcb, n, s, cs, &st.host);
                     else if (st.kv_int8)
                         kv_append_q8_batch(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, steps, kcb, vcb,
@@ -1929,6 +1931,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
+        // STRATA_VERIFY_ECAP (relaxed MTP, opt-in, upstream #3545): cap the window's unique experts before the
+        // plan - token 0 keeps all K picks, the speculative tail keeps the top (cap - K) entries by routing
+        // weight, the rest fold into a kept expert's group at w=0 (no expert traffic for them, zero
+        // contribution).  It changes the output only where a dropped low-weight expert of a draft position
+        // would have flipped it.  Inside the window: graph-capturable.
+        // Decode windows only (n <= kVerifyMaxT, the same rule the route-resident counters print): a prompt read
+        // through wider windows commits every row, so a cap there would drop real experts for no draft to save.
+        // It also keeps the fold inside the CPU pool's per-expert row arrays (cpu::MAXT, checked at init).
+        static const int ecap = [] { const char* v = std::getenv("STRATA_VERIFY_ECAP"); return v ? std::atoi(v) : 0; }();
+        if (ecap > K && n > 1 && n <= strata::kernels::kVerifyMaxT)
+            strata::kernels::verify_ecap(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, ecap, cs);
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -3152,10 +3165,12 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
             std::abort();
         }
     }
-    FlagSet& fs = v->flag_sets_[v->cur_layer_ % (sizeof v->flag_sets_ / sizeof v->flag_sets_[0])];
-    fs.flag = v->h_flagB_;
-    fs.value = want;
-    cudaLaunchHostFunc(v->copy_, [](void* p) { FlagSet* s = (FlagSet*) p; raise_flag(s->flag, s->value); }, &fs);
+    // The flag B is raised by the DEVICE, on the copy stream: the kernel runs after the copy above (the stream
+    // orders them), so the graph that spins on the flag sees "the copy has landed" without a host callback.
+    // A host callback (cudaLaunchHostFunc) puts the driver's callback thread between the copy and the waiting
+    // graph, and its latency on a busy host (the expert pool owns the cores) is larger than the copy it waits
+    // for: the DMA path measured 19.07 ms per token against the copy kernel's 15.6 with it.
+    strata::kernels::raise_flag_dev(v->m_flagB_, want, v->copy_);
 }
 
 void Verifier::publish_plan(void* ctx) {

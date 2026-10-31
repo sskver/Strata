@@ -108,8 +108,18 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+/// STRATA_VERIFY_ECAP (relaxed MTP, opt-in): cap the verify window's expert set in place - token 0 keeps all k
+/// picks, the speculative tail (tokens 1..n-1) keeps the top (cap - k) entries by routing weight; a dropped entry
+/// joins a kept expert's group round-robin with weight 0, so the plan reads no expert the capped set does not name
+/// and the dropped rows contribute exactly zero.  A no-op when n <= k or cap <= k.
+void verify_ecap(int32_t* ids, float* w, int n, int k, int cap, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
+/// Raise a mapped host flag from the device: *flag = value after a system fence, so a graph that spins on it
+/// (wait_flag_ge) sees the value without a host callback.  The DMA path uses it: the copy stream's kernel runs
+/// after its copy, so the flag says "the copy has landed" without the host calling into the driver inside a
+/// verify window (a host callback's latency on a busy host is larger than the copy it waits for).
+void raise_flag_dev(uint32_t* flag, uint32_t value, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream);

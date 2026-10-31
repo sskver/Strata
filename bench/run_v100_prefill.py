@@ -138,7 +138,8 @@ REQUIRED_ENV = {"STRATA_EXPERT_PAIR": "1"}
 # The user service's Environment= lines (runtime consistency; overridable with --env).
 SERVICE_ENV = {"STRATA_ARENA_LOCK": "0", "STRATA_WATCHDOG_S": "300"}
 # A/B diagnostic knobs that must never leak into a clean timing arm.
-DIAGNOSTIC_ENV = ("STRATA_PREFILL_TIMING", "STRATA_TRACE", "STRATA_DECODE_TIMING", "STRATA_SPLIT_TIMING")
+DIAGNOSTIC_ENV = ("STRATA_PREFILL_TIMING", "STRATA_TRACE", "STRATA_DECODE_TIMING", "STRATA_SPLIT_TIMING",
+                  "STRATA_VERIFY_PROFILE")
 
 NVIDIA_FIELDS = (
     "index", "temperature.gpu", "clocks.current.sm", "power.draw", "enforced.power.limit",
@@ -888,20 +889,33 @@ def chain_settings_check(argv: list[str], env: dict, chain: dict, expected_split
 
 # --------------------------------------------------------------------------- compare
 def parse_done(fields: list[str]) -> dict:
-    """The DONE line's named fields (generate.cpp): the engine's own counts, never a request's target.
-
-    The tail fields are appended, so an engine that predates one stops early and the field is absent."""
+    """Parse the positional protocol fields and the engine's named extension tail."""
     out: dict[str, object] = {}
-    for i, name in enumerate(DONE_FIELDS):
-        if i >= len(fields):
-            break
-        value = fields[i]
+    positional = []
+    named = {}
+    for value in fields:
+        key, sep, tail_value = value.partition("=")
+        if sep:
+            named[key] = tail_value
+        elif named:
+            raise ValueError("positional DONE field after named extension")
+        else:
+            positional.append(value)
+    for name, value in zip(DONE_FIELDS, positional):
         if name == "finish":
             out[name] = value
         elif name in ("prompt_ms", "decode_ms", "file_mb"):
             out[name] = float(value)
         else:
             out[name] = int(value)
+    for name, value in named.items():
+        try:
+            out[name] = int(value)
+        except ValueError:
+            try:
+                out[name] = float(value)
+            except ValueError:
+                out[name] = value
     return out
 
 
