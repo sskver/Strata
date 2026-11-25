@@ -5,10 +5,14 @@
 #include "strata/core/conversation_buffer.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <deque>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -372,6 +376,23 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// Skip equal stretches with libc, then locate the first difference in
+// the one block that did not match.
+inline size_t common_token_prefix(const int32_t* a, const int32_t* b, size_t limit) {
+    if (limit == 0 || a[0] != b[0]) return 0;
+    constexpr size_t block = 256;
+    size_t n = 0;
+    while (limit - n >= block) {
+        if (std::memcmp(a + n, b + n, block * sizeof(*a)) != 0) {
+            limit = n + block;
+            break;
+        }
+        n += block;
+    }
+    while (n < limit && a[n] == b[n]) ++n;
+    return n;
+}
+
 /// The K/V extent this checkpoint's backing shares with `prompt`: the longest
 /// common token prefix below the last prompt token, with the image keys below it
 /// equal.  Unlike conversation_prefix it does not require the checkpoint to end
@@ -382,7 +403,10 @@ int64_t conversation_common_prefix(const ConversationCheckpoint& c, const std::v
                                    const std::vector<ConversationImageKey>& images) {
     const size_t limit = std::min(c.ids.size(), prompt.empty() ? size_t(0) : prompt.size() - 1);
     size_t n = 0;
-    while (n < limit && c.ids[n] == prompt[n]) ++n;
+    if constexpr (std::is_same_v<Token, int32_t>)
+        n = common_token_prefix(c.ids.data(), prompt.data(), limit);
+    else
+        while (n < limit && c.ids[n] == prompt[n]) ++n;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -437,6 +461,8 @@ public:
     size_t shared_bytes(const SavedConversation& image) const { return charged_shared(image); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
+    /// Evictions of a pinned conversation (evict_oldest's last resort, older pins than the newest).
+    size_t pinned_evictions() const { return pinned_evictions_; }
     bool pinned(size_t index) const { return entries_.at(index).pinned; }
     // A parked system-prompt prefix (the chain's root) is the same ids for every chat of a client.
     bool has(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) const {
@@ -499,8 +525,7 @@ public:
             const auto& b = checkpoint;
             const auto& shorter = a.ids.size() <= b.ids.size() ? a : b;
             const auto& longer = a.ids.size() <= b.ids.size() ? b : a;
-            const int64_t common = std::mismatch(shorter.ids.begin(), shorter.ids.end(), longer.ids.begin()).first -
-                                   shorter.ids.begin();
+            const int64_t common = common_token_prefix(shorter.ids.data(), longer.ids.data(), shorter.ids.size());
             const bool terminal_rewrite = common < (int64_t) shorter.ids.size();
             if (terminal_rewrite) {
                 // Only a generated reply may be replaced, and this image's own
@@ -627,7 +652,7 @@ public:
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         if (bytes() > budget_ - held - incoming) release_reuse();
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes() > budget_ - held - incoming)) {
-            // Evict ordinary conversations first, then roots. Explicit checkpoint pins stay protected.
+            // Evict ordinary conversations first, then roots, then older checkpoint pins if necessary.
             if (!evict_oldest()) return false;
         }
         return true;
@@ -649,14 +674,34 @@ public:
     // above glibc's mmap threshold, so dropping an entry returns the whole footprint to the kernel at
     // once - the next admission check reads it back from /proc/meminfo.  A piece another entry still
     // shares stays charged to that entry.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // If only conversations with pinned checkpoints remain, evict the oldest parked one, but keep the newest.
+    // A pin belongs to a conversation, so abandoned pinned conversations can otherwise fill the cache indefinitely.
+    // Park order is not a liveness signal: an older pin may still be in use by a client.
+    // False when none can go (empty, or only the newest pinned entry is left).
     bool evict_oldest() {
         auto victim = std::find_if(entries_.begin(), entries_.end(),
                                    [](const Entry& e) { return !e.pinned && !e.image.pinned(); });
         if (victim == entries_.end())
             victim = std::find_if(entries_.begin(), entries_.end(),
                                   [](const Entry& e) { return e.pinned && !e.image.pinned(); });
+        bool leaked_pin = false;
+        if (victim == entries_.end()) {
+            auto newest = std::find_if(entries_.rbegin(), entries_.rend(),
+                                       [](const Entry& e) { return e.image.pinned(); });
+            if (newest != entries_.rend()) {
+                const auto keep = std::prev(newest.base());
+                victim = std::find_if(entries_.begin(), keep, [](const Entry& e) { return e.image.pinned(); });
+                if (victim == keep) victim = entries_.end();
+                leaked_pin = victim != entries_.end();
+            }
+        }
         if (victim == entries_.end()) return false;
+        if (leaked_pin) {
+            ++pinned_evictions_;
+            std::fprintf(stderr, "strata serve: conversation cache: evicting an older pinned conversation (%zu tokens) "
+                                 "to make room; pinned_evictions=%zu\n",
+                         victim->image.live.ids.size(), pinned_evictions_);
+        }
         uncharge(victim->image);
         if (eviction_handler_)
             eviction_handler_(std::move(victim->image), victim->pinned, eviction_context_);
@@ -770,7 +815,7 @@ private:
         }
         ~Reservation() { if (!committed) owner.uncharge(image); }
     };
-    size_t budget_ = 0, slots_ = 0, private_ = 0, evictions_ = 0, superseded_ = 0;
+    size_t budget_ = 0, slots_ = 0, private_ = 0, evictions_ = 0, superseded_ = 0, pinned_evictions_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     struct Entry {
         SavedConversation image;

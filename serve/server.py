@@ -181,6 +181,58 @@ ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thin
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+
+_TOOL_ACTIONS = frozenset((
+    "write writing rewrite rewriting read reading run running check checking inspect inspecting "
+    "edit editing update updating apply applying validate validating verify verifying look looking "
+    "copy copying move moving save saving execute executing promote promoting"
+).split())
+_TOOL_TASKS = frozenset((
+    "command commands copy copies check checks test tests validation edit edits update updates "
+    "rewrite read write move save execution"
+).split())
+# An explicit first-person promise of work is the only shape allowed to end in a period: "Let me verify ... flag."
+# A bare imperative ("Check the logs for errors.") or a statement is a possible final answer, so it needs the colon.
+_TOOL_INTENT = re.compile(r"^(?:I will|I'll|I am going to|I'm going to|I am|I'm|Let me)\s+", re.I)
+# Inline code naming a flag, path or value is part of an action sentence ("add the `--lr-floor` flag"). Fenced blocks
+# are rejected above; an unpaired backtick still reads as quoted material.
+_INLINE_CODE = re.compile(r"`[^`\n]{1,120}`")
+
+
+def _ends_in_tool_preamble(text: str) -> bool:
+    """A narrow action preamble, not a final answer or a quoted example. Only used by the opt-in continuation."""
+    if "```" in text or "~~~" in text:
+        return False
+    tail = text[-512:]
+    if re.search(r"\b(?:example|quoted|format)\b", tail, re.I):
+        return False
+    tail = _INLINE_CODE.sub(" ", tail).replace("**", "").rstrip("*_").rstrip()
+    if not tail or "`" in tail:
+        return False
+    # A colon is the strongest opening; a period only counts with the explicit first-person promise below.
+    colon = tail.endswith(":")
+    if not colon and not tail.endswith("."):
+        return False
+    # Examine the final sentence/line, not earlier rationale. Dots inside file names are not sentence boundaries.
+    phrase = re.split(r"[.!?]\s+|\n", tail[:-1])[-1].strip()
+    if len(phrase) > 256 or not re.match(r"[a-z]", phrase, re.I):
+        return False
+    if re.search(r"[\">]|\b(?:if|not|never|could|would|should|cannot|is|are|was|were)\b|"
+                 r"\b(?:don't|won't|can't)\b", phrase, re.I):
+        return False
+    phrase = re.sub(r"^(?:first|next|now)[, ]+\s*", "", phrase, flags=re.I)
+    intent = _TOOL_INTENT.match(phrase) is not None
+    if not (colon or intent):
+        return False
+    phrase = _TOOL_INTENT.sub("", phrase, count=1).strip()
+    words = re.findall(r"[a-z]+(?:'[a-z]+)?", phrase.lower())
+    if not words:
+        return False
+    if words[0] in ("do", "doing"):
+        # "Doing well:" is not a tool action. A light verb must name a concrete operation as well.
+        return bool(_TOOL_TASKS.intersection(words[1:]))
+    return words[0] in _TOOL_ACTIONS
+
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -1131,6 +1183,12 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        # BPP/BRESUME (ppv=2 engines): slot -> {"read", "total", "ms", "rate", "cache"} of the slot's OWN read,
+        # parsed off the pump thread; empty with an older engine, which is why every reader keeps the fallbacks
+        self.slot_progress: dict[int, dict] = {}
+        # the solo leg of --batch (alone: GEN, not BGEN): the request id reading the prompt right now, so the global
+        # PP line can be attributed to it - no slot_live row exists there, which is why prompt_progress_slot asks here
+        self.solo_reader = None
         self.disk = None                 # DiskStats when --conversation-cache-disk is set: the L3 store's readings
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
@@ -1338,6 +1396,20 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
+            if line.startswith(("BPP ", "BRESUME ")):           # a BPP-capable engine (INFO ppv=2): per-slot read state
+                f = line.split()                                  # BPP <slot> <read> <total> <ms> <rate>
+                try:                                              # BRESUME <slot> <n>: cached prefix of that slot's prompt
+                    if f[0] == "BPP" and len(f) >= 4:
+                        self.slot_progress[int(f[1])] = {"read": int(f[2]), "total": int(f[3]),
+                                                         "ms": float(f[4]) if len(f) >= 5 else 0.0,
+                                                         "rate": float(f[5]) if len(f) >= 6 else 0.0,
+                                                         "cache": self.slot_progress.get(int(f[1]), {}).get("cache", 0)}
+                    elif f[0] == "BRESUME" and len(f) >= 3:
+                        self.slot_progress[int(f[1])] = {"read": 0, "total": 0, "ms": 0.0, "rate": 0.0,
+                                                         "cache": int(f[2])}
+                except (IndexError, ValueError):
+                    pass
+                continue                        # additive telemetry: the global PP still drives every timeout
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -1935,6 +2007,7 @@ class StrataEngine:
                     if started is not None:
                         started()
                     phase = "solo"
+                    self.solo_reader = getattr(cancel, "_strata_request_id", None)
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
@@ -1961,6 +2034,7 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    self.solo_reader = None
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2054,7 +2128,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self.slot_live[slot] = live
+                    self.open_slot(slot, live)             # (drops the numbers a previous read left behind)
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
@@ -2076,8 +2150,14 @@ class StrataEngine:
                             asked = True
 
                     def note_progress():
-                        # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
+                        # the terminal layer's live prompt counter (the batch admission path): this slot's own
+                        # BPP numbers when the engine prints them (ppv=2), else the global PP as before
+                        if live["state"] != "reading":
+                            return
+                        sp = self.slot_progress.get(slot)
+                        if sp and sp.get("total"):
+                            live["prompt_read"] = sp["read"]
+                        elif self.progress:
                             live["prompt_read"] = self.progress[0]
                     try:
                         for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress())):
@@ -2181,6 +2261,7 @@ class StrataEngine:
                             break
                         return
         finally:
+            self.solo_reader = None           # whatever leg ended: no request owns the global PP line now
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
@@ -2286,6 +2367,14 @@ class StrataEngine:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
         return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
                                         bool(self.slot_held[b]), self.slot_used[b]))
+
+    def open_slot(self, slot: int, live: dict) -> None:
+        """Admission: publish a slot's live row.  slot_progress is only ever read as "this slot's current read", so
+        the numbers the PREVIOUS read on this slot left there must go with its row: a heartbeat that fires before
+        the engine's first BPP line of the new read would otherwise report the old read's tokens (a fresh admission
+        showing 18,658 of 18,681 read, or None from the short-read gate, for a prompt of 9,000 tokens)."""
+        self.slot_progress.pop(slot, None)
+        self.slot_live[slot] = live
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
@@ -3631,6 +3720,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.tool_call_continuation = False           # opt-in: one tool opening after an abandoned action preamble
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -5227,6 +5317,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+        tool_continued = False                        # never more than one action-preamble continuation per request
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
@@ -5529,6 +5620,34 @@ class Service:
                                     raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
                                     evs = cut(parser.feed(detok.push(t)))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        yield "event", ev
+                                prompt = prompt + seg + extra
+                                finish = "length"
+                                continue
+                        if (self.tool_call_continuation and not tool_continued and tools and finish == "stop"
+                                and not calls and not announced and parser.state == "content"
+                                and not parser.buf and not parser.pending
+                                and not detok.pending() and stops is None and not cancel.is_set()
+                                and _ends_in_tool_preamble("".join(answer))):
+                            # The model ended after announcing an immediate action. Open the native tool envelope
+                            # once; the model still writes the tool and its arguments. Nothing is inferred from prose.
+                            extra = self.tok.encode("\n\n" + forced_call("required", tools), parse_special=True)
+                            if max_new - n - len(extra) >= 64:
+                                # Recovery must not announce an incomplete call to the client. Ordinary model calls
+                                # still stream their arguments; this extra attempt is delivered only when complete.
+                                parser.stream_tools = False
+                                tool_continued = True
+                                with self.status_lock:
+                                    self.totals["tool_call_continuations"] = self.totals.get("tool_call_continuations", 0) + 1
+                                print("[strata] reply ended on an action preamble without a call: opening a tool "
+                                      "call once and continuing (tool_call_continuation)", flush=True)
+                                for t in extra:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    collect_reply(evs, answer, calls, announced)
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -5968,6 +6087,47 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
+def prompt_progress_slot(svc: Service, request_id):
+    """`prompt_progress` for one request while the engine runs with --batch ("parallel"): a bare PP line is one
+    global line for the whole engine, never this request's alone, which is why prompt_progress() says None there.
+    The batch admission path already copies the live prompt counter into the slot's own /metrics row (`note_progress`
+    under the control lock, per PP line), so find the slot holding this request - _run stamps request_id onto the
+    cancel event and the admission records it in slot_live - and build the same four fields from it.  `cache` is 0
+    (a batched read prints no per-slot RESUME; a reused prefix only makes the bar a little behind), `time_ms` runs
+    from the admission.  None when this request is not reading a prompt right now: queued, decoding, finished, or
+    the last chunk inside --short-read of the end, exactly as the solo path reports None there."""
+    if not request_id:
+        return None
+    engine = svc.engine
+    if getattr(engine, "solo_reader", None) == request_id:
+        # the solo leg of --batch: this request is the engine's only read, so the global PP line IS its progress -
+        # the same four fields prompt_progress() builds for a non-batched engine, tail gate included
+        progress = getattr(engine, "progress", None)
+        if not progress:
+            return None
+        read, total = progress
+        tail = getattr(engine, "short_read", PP_DONE_TAIL)
+        if total <= 0 or total - read <= tail:
+            return None
+        return {"total": int(total), "cache": int(getattr(engine, "reused", 0) or 0), "processed": int(read),
+                "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
+    for b, r in enumerate(getattr(svc.engine, "slot_live", [])):
+        if r is None or r.get("request_id") != request_id or r.get("state") != "reading":
+            continue
+        sp = getattr(svc.engine, "slot_progress", {}).get(b)
+        tail = getattr(svc.engine, "short_read", PP_DONE_TAIL)   # the same gate the solo path applies
+        if sp and sp.get("total"):
+            # the exact read of THIS slot (a ppv=2 engine): its own cache, milliseconds and rate
+            total, read, cache, ms = sp["total"], sp["read"], sp.get("cache", 0), sp.get("ms", 0.0)
+        else:
+            total, read = int(r.get("prompt_tokens") or 0), int(r.get("prompt_read") or 0)
+            cache, ms = 0, (time.time() - r.get("started", time.time())) * 1000
+        if total <= 0 or total - read <= tail:
+            return None
+        return {"total": total, "cache": cache, "processed": read, "time_ms": int(ms)}
+    return None
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
@@ -5990,6 +6150,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
+            if want_progress and pp is None and getattr(svc.engine, "batch", 0) \
+                    and getattr(svc, "progress_in_batch", False):
+                # "parallel" ("progress_in_batch": true, opt-in): the global PP is not this request's, so ask which
+                # batch slot holds it.  Off by default: without the flag the batching path sends no progress, as before.
+                pp = prompt_progress_slot(svc, getattr(cancel, "_strata_request_id", None))
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
             c = chunk({})
@@ -8147,6 +8312,11 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+    # the control vector's switch: true or false only.  Any other type ("false", 0, 1, {}) used to replace the
+    # configured default in run()'s merge and projection_key dropped it, so the engine ran with its own default: ON
+    proj = (req or {}).get("experimental_speed_projection")
+    if proj is not None and not isinstance(proj, bool):
+        raise ValueError("experimental_speed_projection: true or false")
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
@@ -8557,6 +8727,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.progress_in_batch = cfg.get("progress_in_batch") is True    # "parallel": report each request's own prefill
+                                                                     # progress from its batch slot (off: no PP while
+                                                                     # batching, exactly as the engine's global line says)
+    svc.tool_call_continuation = cfg.get("tool_call_continuation") is True
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)

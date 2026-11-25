@@ -4,11 +4,38 @@ The technical side of Strata: every measured number, the API, images, all settin
 New here? Start with the [README](../README.md); installing step by step is in [INSTALL.md](INSTALL.md), the models in
 [MODELS.md](MODELS.md), common problems in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
-> **On this page:** [Speed](#speed-measured) · [Other GPUs](#other-gpus-estimated) · [Which model?](#which-model) ·
-> [Requirements](#before-you-start) · [Windows](#windows) · [Linux](#linux) · [API](#using-it) ·
-> [MCP tools](#tools-from-mcp-servers) · [MCP server](#manage-strata-from-your-ai-assistant-mcp-server) ·
-> [Images](#images-vision) ·
-> [Troubleshooting](#troubleshooting) · [How it works](#how-it-works)
+This page is the measurement record. The complete reference for each setting is in its own page:
+[engine flags](ENGINE_FLAGS.md), [environment variables](ENVIRONMENT.md), [server options and
+endpoints](SERVER.md), [terminal commands](TERMINAL.md), and [performance tuning](TUNING.md). The
+[docs index](README.md) lists every page and its purpose.
+
+Conversation-cache lookup skips equal token blocks with the platform's
+byte comparison. On a Ryzen 5 3600, a warm 131,072-token exact match took
+about 11 µs instead of 35 µs per candidate. This is CPU lookup time, not
+prefill throughput; cache selection and image checks are unchanged.
+
+> **On this page**
+>
+> - **Changes:** [v0.1.36](#upstream-v0136-in-the-v100-fork) · [v0.1.39](#upstream-v0139-in-the-v100-fork) ·
+>   [Retained CPU, PLE and Volta changes](#retained-cpu-ple-and-volta-changes) ·
+>   [CUDA opt-in switches (0.1.45)](#cuda-opt-in-switches-measured-for-0145-rtx-3060-and-rtx-a4000-sm_86-all-off-unless-you-set-them)
+> - **Per card:** [RTX 30 and P100 defaults](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) ·
+>   [Compute capability 12.0](#compute-capability-120-cards-faster-decode-bitwise-and-fused-prompt-experts-by-default)
+> - **Speed:** [Speed (measured)](#speed-measured) · [Other GPUs](#other-gpus-estimated)
+> - **Model and requirements:** [Which model](#which-model) · [Before you start](#before-you-start)
+> - **Setup:** [Windows](#windows) · [Linux](#linux) · [Sharing the GPU](#sharing-the-gpu-with-other-programs-optional)
+> - **API:** [Using it](#using-it) · [MCP tools](#tools-from-mcp-servers) ·
+>   [MCP server](#manage-strata-from-your-ai-assistant-mcp-server) · [Images](#images-vision)
+> - **Engine switches** (all opt-in unless the heading says otherwise):
+>   [CPU share](#short-prompts-the-cpu-shares-the-experts-on-by-default-on-one-nvidia-gpu-strata_prefill_cpu_share) ·
+>   [Tail skip](#missed-experts-in-a-verify-window-the-tail-is-skipped-on-by-default-on-cuda-strata_route_tail_skip) ·
+>   [Expert set cap](#a-verify-windows-expert-set-can-be-capped-opt-in-strata_verify_ecap) ·
+>   [PCIe share](#the-pcie-share-of-the-missed-experts-is-set-from-the-cpus-speed-cuda-single-gpu-no---pcie-frac) ·
+>   [Prompt chunk](#the-prompt-chunk-follows-the-hosts-memory-linux-file-tier-on-by-default-strata_prefill_host_plan0-turns-it-off) ·
+>   [More 0.1.41 switches](#more-opt-in-switches-measured-for-0141-all-off-unless-you-set-them) ·
+>   [Thread placement](#thread-placement---aux-cpus-linux-off-by-default) ·
+>   [Speed projection](#experimental-speed-projection-experimental-off-by-default)
+> - **Operations:** [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Credits and licenses](#credits-and-licenses)
 
 ---
 
@@ -1459,6 +1486,25 @@ print(r.choices[0].message.content)
   end-of-turn token with no `</think>`: the content is empty and an agent stops. `"reasoning_close_retry": true` in
   `strata-<model>.json` closes the thinking once (as the thinking budget does) and continues, once per request, only for
   a reply that ended that way with no answer and no tool call. Off by default.
+  This is separate from `tool_call_recovery`: a sentence such as "Let me look at the file" is not a tool call.
+  The continuation lets the model produce an answer or a call; it does not guess a tool name or arguments from
+  that sentence. It does not retry a normal answer that merely promises more work.
+- **An action preamble with no tool call (opt-in).** `"tool_call_continuation": true` handles a narrower kind of
+  early stop in the visible answer: an immediate action preamble ending in a colon, such as "Writing minimal
+  and validating immediately:", or an explicit first-person action promise ending in a period, such as
+  "Let me verify properly and add the `--lr-floor` flag." Inline code naming a flag or path is allowed.
+  Concrete actions include checking, verifying, looking, copying and rewriting. A bare instruction ending
+  in a period, such as "Check the logs.", is not enough. With tools available, no call already started,
+  and room for at least 64 more tokens after the opening, the server opens the native tool envelope and
+  continues once within the same request.
+  The model supplies the tool and arguments (the normal required-tool opening names it when only one is available).
+  This is a heuristic, not proof of intent: it can mistake prose for an action. Leave it off when that trade-off
+  is not wanted. Known code fences, quoted examples, negative or conditional phrases, ordinary final answers,
+  requests with stop strings, token-limited turns and cancellations do not trigger it. The extra call is buffered
+  until complete, so an interrupted attempt is not announced as an executable call.
+  `/api-monitor` shows **Action-preamble continuations**; `/metrics` counts attempts in
+  `totals.tool_call_continuations`, not successful tool executions. Counts reset on server restart.
+  This does not validate generated source code, finish the agent's task, or restart an already completed client turn.
 - **A reply stuck on one token is ended (0.1.39, #606).** When a reply repeats the same token 256 times in a row, the
   server ends it there with `finish_reason` `"length"` and says so in its window: a model in a loop, or a broken
   state that answers one token forever (#606 saw 36,689 tokens of `!`). `"repeat_stop_tokens": N` in
@@ -1739,13 +1785,14 @@ greedy answer was the same text as the full read. Without the flag nothing chang
 A request can say where the document ends: `"strata_prefix": {"messages": 1}` (the first message is the document),
 `{"message": 0, "chars": 210000}` (the first 210,000 characters of message 0, for a client that sends the document and
 the question in one message) or `{"tokens": 12345}`. The engine reads the prompt in two parts there, keeps the checkpoint
-at the boundary pinned (retention never evicts it, a parked conversation holding it stays parked, `SAVE` keeps it) and,
-when a later question resumes from it, does not park the question it leaves. So the next question starts at the end of
-the document, and 20 questions cost one read of it. Without the field the server's checkpoints are where they were: the
+at the boundary pinned (`SAVE` keeps it), and when a later question resumes from it, does not park the question it
+leaves. If the parked cache needs room and has no unpinned checkpoint entries to evict, it can evict older parked
+conversations with pins, but keeps the most recently parked pinned conversation. If a pin is evicted, the next
+question may need to read the document again. Without the field the server's checkpoints are where they were: the
 last turn's start, the system prompt's end and every `--prompt-cache-every` tokens, so a question that follows a long
 document in the same chat re-reads up to 16K tokens of it (55 s at 262K on a Tesla P100). The field is checked against the
 prompt's own ids (the prefix is always the longest common start), a prefix that cannot be marked is said in the server's
-window and ignored, and a malformed field is a 400. One pinned prefix at a time per engine (a new one replaces it);
+window and ignored, and a malformed field is a 400. A new pin replaces the previous one in the same conversation;
 it needs `--prompt-cache 3` or more. `tools/research_run.py` runs a document and a question list against a server with and
 without it. The engine's own key is `pin=N` on the `GEN` line.
 
@@ -2796,6 +2843,22 @@ experts only and the fold skips an expert that is full; if no expert has room, t
 weight becomes 0. The limit matters: the CPU expert pool keeps `MAXT` rows per expert (`cpu/expert.hpp`,
 `ExpertJobMulti::act/out/nact`), and the engine already refuses a window wider than `MAXT` at start-up.
 
+The cap has a width floor too, checked at start-up against the draft window (`--spec` after the suffix/lookup
+adjustment - the widest window the drafter can offer, not the pipeline buffer's capacity): `N` keeps `N-K` tail
+entries for `spec-1` draft rows, so a configuration under one entry per draft row (`N < K + spec - 1`) is refused,
+and one under two per row prints a warning naming both numbers. This check also applies to suffix and oracle drafts
+without an MTP head. Below that floor a draft row's picks are all folded
+to weight 0, so the row is computed from a fraction of its experts and the window's output changes far beyond the
+low-weight flip above. `--spec 8` with `N=16` is such a configuration: 6 tail entries for 7 draft rows (70 picks).
+In a paired agentic A/B on two V100s (same 448de7bb binary and prompt, only this option changed, 5 seeds x 4 turns),
+the capped arm finished 12 of 20 turns as truncated reasoning with no tool call and no text, against 0 of 20
+uncapped; the capped arm also accepted more drafts (62.3% against 56.7%).
+
+The cost is graded by the per-draft-row budget, not by `--spec` alone. The same loop at `--spec 4` (`spec` 6 after the
+suffix adjustment) finished 7 of 20 turns truncated with `N=16` (1.20 per row) and 4 of 20 with `N=20` (2.00 per row),
+against 0 of 20 with the option off. `N=20` at `--spec 4` is the width the measurements above used, so even the
+documented setting changes an agentic turn's course; this rig's daily service keeps the option off.
+
 The option applies to decode windows only (a window no wider than `kVerifyMaxT`). A prompt read through wider windows
 commits every row, so a cap there would drop real experts with no draft to save. `N <= K` and a one-token window are
 no-ops, and the default path is unchanged.
@@ -2918,7 +2981,7 @@ the pairs in which the switched arm won). They are here so you can try them on y
   On HIP, gfx1100-gfx1102, gfx1150 and gfx1151 use 16-token WMMA chunks with FP16 operands and a fused output norm; other cards and short
   chunks keep the existing path. It changes rounding too (first-token KL against the default 0.006-0.007 on average, the same top
   token in 12 of 12 prompts); on a Radeon 8060S (gfx1151) the layer's recurrence is 1.6x faster and a 4K-128K prompt after a warm-up prompt 1.4-2.1%; see
-  [the HIP conditions and numerical checks](AMD_HIP.md#opt-in-chunked-prompt-gdn-on-gfx11).
+  [the HIP conditions and numerical checks](AMD_HIP.md).
 - **`STRATA_FS_SLOTS=N`: the Foresight swap space** (q8atnight, #1348): N VRAM slots per layer, refilled on a copy stream
   with the experts that just missed and with the ones the next layer's router predicts (`STRATA_FS_AHEAD=0` for the
   misses only), so that an expert the cache lacks can be computed on the GPU instead of by the CPU. The model's own router

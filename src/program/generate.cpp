@@ -2171,7 +2171,8 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), "
+                         "switch per batch slot\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
     return true;
 }
@@ -3393,24 +3394,31 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        // Only PLE needs a table.  --no-ple is the documented ablation, so it must not demand a shard it will not
+        // read: the words said "no shard holds per_layer_token_embd.weight" while the flag, not the model, was the
+        // reason (the check below keeps --ple-gguf and --no-ple mutually exclusive).
+        if (!o.no_ple && o.ple_gguf.empty()) {
             std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
-                                 "shard of the model holds per_layer_token_embd.weight\n");
+                                 "shard of the model holds per_layer_token_embd.weight; --no-ple is the ablation\n");
             return 2;
         }
         o.stream_token = true;
         o.gr_native_mmvf = true;
         o.native_bf16 = o.native_bf16_extra = true;
-        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
-        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        o.native_moe_combine = o.native_gdn = o.native_router = true;
+        o.native_qsa = o.native_qsa_indexer = o.native_rope = true;
+        // The PLE key and its post-ops are part of the PLE layer, so --no-ple ablates them with the table; left on,
+        // they would be refused below ("--native-ple-postops requires PLE enabled") and the ablation could never run.
+        o.native_ple_key = o.native_ple_postops = !o.no_ple;
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
-            bool ple_only = false;
-            try {
+            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections, and --no-ple
+            // leaves the path empty: neither belongs in the dense list (an empty entry fails to open by name)
+            bool ple_only = o.ple_gguf.empty();
+            if (!ple_only) try {
                 strata::GgufFile pg(o.ple_gguf);
                 if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
             } catch (const std::exception&) {}
@@ -3944,10 +3952,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // --no-ple reads no PLE key at all, so its row is skipped as if it were served natively: a native pack holds
+        // that row as shape only (dst_bytes 0), and the loader refuses such a row it was not told to skip.  Placed
+        // after keep_unquantized_ple_key so a --compat-bf16 pack's arena copy does not undo it.
+        if (o.no_ple) skip.insert("blk.1.ple_key.weight");
         if (native_pack) skip.insert("token_embd.weight");
-        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+        // STRATA_HC_Q8=1: the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
+        // quantizes them from the pack file), so their bf16 copy is not loaded, including on a layer split.
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested())
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split with explicit split points: every GPU holds only the dense weights of ITS layers (the PLE tensors
@@ -5367,6 +5379,29 @@ int main(int argc, char** argv) {
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
 
+    // Check every speculative draft source, including suffix/oracle drafts without an MTP head.
+    // Use the adjusted draft window, not the pipeline buffer's capacity.
+    if (const char* ecap_env = std::getenv("STRATA_VERIFY_ECAP"); ecap_env && o.spec >= 2) {
+        const int ecap_cfg = std::atoi(ecap_env), k_cfg = (int) ss.k, rows = o.spec - 1;
+        if (ecap_cfg > k_cfg) {
+            const int kept = ecap_cfg - k_cfg;
+            if (kept < rows) {
+                std::fprintf(stderr, "strata generate: STRATA_VERIFY_ECAP=%d cannot serve a %d-token window: it "
+                                     "keeps %d of the tail's %d picks, under one expert for each of the %d draft "
+                                     "rows, and a draft row computed from a fraction of its experts changes the "
+                                     "output far beyond a low-weight flip. Raise the cap to at least %d (one "
+                                     "expert per draft row), or lower --spec.\n",
+                             ecap_cfg, o.spec, kept, rows * k_cfg, rows, k_cfg + rows);
+                return 1;
+            }
+            if (kept < 2 * rows)
+                std::fprintf(stderr, "strata generate: STRATA_VERIFY_ECAP=%d over a %d-token window keeps %d of "
+                                     "the tail's %d picks (%.2f per draft row, under 2); choose N from the "
+                                     "workload's measured avg T - the option changes the output where those rows "
+                                     "matter\n", ecap_cfg, o.spec, kept, rows * k_cfg, double(kept) / double(rows));
+        }
+    }
+
     // Load the draft before batch slots and before the host arena is registered with both CUDA contexts.
     // Slot admission must leave room for the draft on the last stage; WDDM also requires the early upload.
     strata::core::MtpDrafter mtp;
@@ -6202,6 +6237,9 @@ int main(int argc, char** argv) {
     // runtime's loans, so the plan and the layout cannot disagree.
     std::vector<int64_t> sized_slots;
     strata::prefill::VramPlan plan;   // outlives the block: the post-touch correction holds the cache to its figure
+    // STRATA_SPLIT_OWN_PRIMARY: the chunk the split's first card keeps its own prompt buffers for (0 = borrow).
+    int64_t split_primary_own_chunk = 0;
+    int64_t split_primary_own_headroom = 0;   // VRAM kept free beside those buffers (STRATA_SPLIT_OWN_HEADROOM_MIB)
     strata::prefill::EffectivePrefillPlan effective_prefill;   // what the FINAL cache actually validated
     bool posttouch_validated = false;
     // the chunk/loan policy's knobs and costs, built once for the startup plan's post-touch correction and the
@@ -6239,6 +6277,45 @@ int main(int argc, char** argv) {
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
         const int64_t session_b =
             (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, multi_gpu ? split_at[0] : -1);
+        // ---- STRATA_SPLIT_OWN_PRIMARY: A SPLIT'S FIRST CARD KEEPS ITS OWN PROMPT BUFFERS.  Its cache is capped at
+        // its own pair count, so the VRAM that count leaves unused either funds the prompt buffers or is handed back
+        // through a loan that evicts those experts and re-reads them over that card's link on every chunk, then
+        // refills them.  Own them when the cache loses fewer bytes that way than a loan of the same chunk takes.
+        // Opt-in: it changes which experts a full card keeps resident.
+        static const bool own_primary_on = [] {
+            const char* v = std::getenv("STRATA_SPLIT_OWN_PRIMARY");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (own_primary_on && multi_gpu && !o.no_prefill_borrow && !profile.empty()) {
+            const int64_t chunk = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
+            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, chunk, -1) +
+                                  strata::prefill::kOwnedPageMarginBytes;
+            // STRATA_SPLIT_OWN_HEADROOM_MIB: VRAM kept free on that card beside its own buffers, for a lazily loaded
+            // sibling (--vision's projector and scratch) or a workspace.  0 (the default): the measured layout.
+            static const int64_t own_headroom = [] {
+                const char* v = std::getenv("STRATA_SPLIT_OWN_HEADROOM_MIB");
+                const long long mib = v != nullptr ? std::atoll(v) : 0;
+                return (int64_t) std::max<long long>(0, mib) << 20;
+            }();
+            const uint64_t mandatory = ((uint64_t) o.vram_reserve_mib << 20) + (uint64_t) pipe_first +
+                                       (uint64_t) own_headroom;
+            uint64_t pairs = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (const auto& pr : profile)
+                pairs += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first));
+            const uint64_t avail = free_b > mandatory ? free_b - mandatory : 0;
+            const uint64_t cache_now = std::min(pairs, avail);
+            const uint64_t cache_own = std::min(pairs, avail > need ? avail - need : 0);
+            const uint64_t loss = cache_now - cache_own;
+            if (chunk > 0 && free_b >= mandatory + need && loss < need) {
+                split_primary_own_chunk = chunk;
+                split_primary_own_headroom = own_headroom;
+                std::fprintf(stderr, "strata generate: split: CUDA0 keeps its own prompt buffers for a %lld-token "
+                                     "chunk (%.2f GiB; its cache gives up %.2f GiB of %.2f, a loan would take %.2f)\n",
+                             (long long) chunk, (double) need / 1073741824.0, (double) loss / 1073741824.0,
+                             (double) pairs / 1073741824.0, (double) need / 1073741824.0);
+            }
+        }
         strata::prefill::StartupVramInput in;
         in.free_bytes = free_b;
         in.user_reserve_bytes = (uint64_t) o.vram_reserve_mib << 20;
@@ -6257,13 +6334,15 @@ int main(int argc, char** argv) {
         in.prefill_borrow = prefill_borrow_available;
         in.prefill_auto = o.prefill_auto;
         in.prefill_chunk = o.prefill_chunk;
+        in.primary_own_chunk = split_primary_own_chunk;
         in.spec_needs_cache = o.spec > 0;
         // the hit-path scratch, the verify windows and the decode graphs stay funded by the reserve by design
         // (--vram-reserve-mib's documented job, #199): the planner does not price them individually, and the
         // post-touch correction keeps an owned prefill from consuming their room.
         // A layer split books its per-stage windows itself (stage_room's kWindowMib); --pipeline-windows' own
         // second verifier and GDN snapshots (pipe_first) are booked here, beside the reserve.
-        in.runtime_reserve_bytes = (uint64_t) pipe_first;
+        in.runtime_reserve_bytes = (uint64_t) pipe_first +
+                                   (uint64_t) (split_primary_own_chunk > 0 ? split_primary_own_headroom : 0);
         in.lend.min_keep_slots = 128;
         in.lend.lend_pct = kAutoLendPct;
         in.lend.auto_ceiling = auto_ceiling;
@@ -8382,7 +8461,7 @@ int main(int argc, char** argv) {
     };
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
-        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
+        if (split_primary_own_chunk == 0 && o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
             int64_t chunk = o.prefill_chunk;
             const int64_t k = plan_lend(chunk);
             if (k > 0) lend_from = xcache.slots() - k;
@@ -8434,6 +8513,7 @@ int main(int argc, char** argv) {
                 const int64_t le = i == 0 ? split_at[0] : stages[i - 1]->le;
                 if (xc.slots() <= 0 || le <= lb) continue;
                 const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ses, bound);
+                if (i == 0 && split_primary_own_chunk > 0) continue;   // its own buffers: nothing of this cache is lent
                 if (own_ok) {   // the card funds its buffers at any chunk the scan can pick: nothing is lent
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
@@ -8778,6 +8858,7 @@ int main(int argc, char** argv) {
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
             // (no split) this reduces to plan_lend exactly, so the single-GPU loan is unchanged from main.
             auto fits_one = [&](const PfPart& p, int64_t c, bool cap) -> bool {
+                if (split_primary_own_chunk > 0 && &p == &pf_parts[0]) return true;   // it owns its buffers: no loan
                 const int64_t k = part_slots(p, c);
                 if (k <= 0 || k + 128 > p.cache->slots()) return false;
                 return !(cap && k * 100 > kAutoLendPct * p.cache->slots());
@@ -8808,6 +8889,7 @@ int main(int argc, char** argv) {
                 int64_t room = cap;
                 for (const PfPart& p : pf_parts) {
                     if (only != nullptr && &p != only) continue;
+                    if (split_primary_own_chunk > 0 && &p == &pf_parts[0]) continue;   // its ring is in its own buffers
                     // clamped at 0: a cache under 128 slots has a negative lend budget, and `slots - budget` is
                     // then `slots`, which is off_[slots] - the end of the prefix sum, so that cache lends 0 bytes
                     // rather than reading one entry past its offsets
@@ -8885,6 +8967,7 @@ int main(int argc, char** argv) {
                 uint64_t gc_bytes = 0;
                 int64_t gc_slots = 0;
                 for (const PfPart& p : pf_parts) {
+                    if (split_primary_own_chunk > 0 && &p == &pf_parts[0]) continue;
                     gc_bytes += (uint64_t) std::max<int64_t>(0, (int64_t) p.cache->bytes());
                     gc_slots += p.cache->slots();
                 }
@@ -8894,6 +8977,7 @@ int main(int argc, char** argv) {
                         bytes = 0;
                         slots = 0;
                         for (const PfPart& p : pf_parts) {
+                            if (split_primary_own_chunk > 0 && &p == &pf_parts[0]) continue;
                             const int64_t k = part_slots(p, c);
                             if (k <= 0) continue;
                             slots += k;
@@ -8970,7 +9054,10 @@ int main(int argc, char** argv) {
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, -1, srcp != nullptr);
-                        if ((uint64_t) fb >= need + (3ull << 29)) {
+                        const uint64_t headroom = (split_primary_own_chunk > 0 && &p == &pf_parts[0])
+                                                      ? (uint64_t) strata::prefill::kOwnedPageMarginBytes
+                                                      : (3ull << 29);
+                        if ((uint64_t) fb >= need + headroom) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
@@ -10393,6 +10480,9 @@ int main(int argc, char** argv) {
         // failed): a request cancelled here keeps them as the live conversation instead of dropping what it restored
         bool pp_exact = false;
         Clock::time_point pp_t0 = Clock::now();
+        // BPP: the batch slot the prompt being read belongs to (admit_slot; -1: solo).  Atomic: the on_chunk
+        // callback prints its slot-tagged twin of PP from the prompt read's own thread (--prefill-pipe).
+        std::atomic<int> pp_slot{-1};
         int64_t recent_kv_cells = 0;
         auto last_kv_activity = Clock::now();
         // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
@@ -10992,6 +11082,9 @@ int main(int argc, char** argv) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                         ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
+            if (pp_slot.load() >= 0)   // BPP <slot> <read> <total> <ms> <rate>: PP's additive slot-tagged twin
+                std::printf("BPP %d %lld %lld %.0f %.1f\n", pp_slot.load(), (long long) done,
+                            (long long) pp_total, ms, ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
             strata::core::progress_beat();
             std::fflush(stdout);
@@ -12263,7 +12356,7 @@ int main(int argc, char** argv) {
                         "conversation_cache_disk_bytes=%llu conversation_cache_disk_recoveries=%llu "
                         "conversation_cache_disk_corruptions=%llu conversation_cache_keep_root=%d "
                         "conversation_cache_disk_keep_root=%d prefill_cap=%lld prefill_stages=%d stream_all_min=%lld "
-                        "prefill_pipe=%g%s prefill_only=1 engine=" STRATA_VERSION "\n",
+                        "prefill_pipe=%g%s prefill_only=1 ppv=2 engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -14561,6 +14654,7 @@ int main(int argc, char** argv) {
             pp_reached = read_from;
             pp_exact = true;   // a restore, a checkpoint mount or a zeroed session: the state is exactly at read_from
             pp_t0 = r0;
+            pp_slot = admit_slot;   // BPP: every PP of this read gets the slot's twin (admit_slot: -1 solo, BGEN b)
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
             {
@@ -14569,6 +14663,14 @@ int main(int argc, char** argv) {
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+            if (admit_slot >= 0)   // BRESUME <slot> <n>: the per-slot cached prefix the server can count as cache
+                std::printf("BRESUME %d %lld\n", admit_slot, (long long) resume);
+            // llama.cpp's first prompt_progress arrives when the prompt read STARTS, not at its first chunk: an
+            // opening PP with processed = the cached prefix (0 work done, 0 ms) so a progress bar shows 0% right
+            // away.  The 3-field form keeps the server's rate estimate unset (a real rate comes with chunk 1).
+            std::printf("PP %lld %lld 0\n", (long long) read_from, (long long) n);
+            if (admit_slot >= 0)   // and this slot's own opening, the BPP twin of the line above
+                std::printf("BPP %d %lld %lld 0 0.0\n", admit_slot, (long long) read_from, (long long) n);
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
             // A SHORT PART OF THE PROMPT - the new message of a chat that continues from a checkpoint, the assistant
@@ -14698,6 +14800,9 @@ int main(int argc, char** argv) {
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
+                if (pp_slot.load() >= 0)   // BPP: the windows read belongs to this slot
+                    std::printf("BPP %d %lld %lld %.0f %.1f\n", pp_slot.load(), (long long) b,
+                                (long long) pp_total, ms, ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
                 std::fflush(stdout);
                 return true;
@@ -14758,6 +14863,9 @@ int main(int argc, char** argv) {
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
+                if (pp_slot.load() >= 0)   // BPP: the windows read belongs to this slot
+                    std::printf("BPP %d %lld %lld %.0f %.1f\n", pp_slot.load(), (long long) b,
+                                (long long) pp_total, ms, ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
                 std::fflush(stdout);
                 return true;
@@ -15897,6 +16005,9 @@ int main(int argc, char** argv) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                     std::printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
                                 ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
+                    if (pp_slot.load() >= 0)   // BPP: the prompt's end reaches the server tagged as this slot's
+                        std::printf("BPP %d %lld %lld %.0f %.1f\n", pp_slot.load(), (long long) to,
+                                    (long long) pp_total, ms, ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
                     std::fflush(stdout);
                 }
                 if (!sp_ok) {
@@ -17533,6 +17644,10 @@ int main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
+                    // the slot's rows keep the setting its prompt was read with (the main session's flag follows the
+                    // next request from here on; one flag for the device steered every slot by the request admitted last)
+                    if (strata::kernels::cvec().loaded())
+                        strata::kernels::cvec_set_slot_enabled(admit_slot, strata::kernels::cvec_enabled());
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
